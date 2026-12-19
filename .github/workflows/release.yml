@@ -1,0 +1,88 @@
+name: Build Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.rid }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rid: linux-x64
+          - os: ubuntu-latest
+            rid: linux-arm64
+          - os: windows-latest
+            rid: win-x64
+          - os: windows-latest
+            rid: win-arm64
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "11.0.x"
+
+      - name: Restore dependencies
+        run: dotnet restore image-mcp.sln
+
+      - name: Publish
+        run: dotnet publish image-mcp.csproj -c Release -r ${{ matrix.rid }} --self-contained true -p:PublishSingleFile=true -o artifacts/${{ matrix.rid }}
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Copy-Item appsettings.example.json "artifacts/${{ matrix.rid }}/appsettings.json"
+          Compress-Archive -Path "artifacts/${{ matrix.rid }}/*" -DestinationPath "image-mcp-${{ matrix.rid }}.zip"
+
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp appsettings.example.json "artifacts/${{ matrix.rid }}/appsettings.json"
+          cd "artifacts/${{ matrix.rid }}"
+          chmod +x image-mcp || true
+          zip -r "../../image-mcp-${{ matrix.rid }}.zip" .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: image-mcp-${{ matrix.rid }}
+          path: image-mcp-${{ matrix.rid }}.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -la dist
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

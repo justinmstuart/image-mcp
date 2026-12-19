@@ -1,12 +1,13 @@
 # Image MCP Server
 
 [![CI](https://github.com/justinmstuart/image-mcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/justinmstuart/image-mcp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/justinmstuart/image-mcp)](https://github.com/justinmstuart/image-mcp/releases/latest)
 
 A Model Context Protocol (MCP) server for searching images using the Unsplash API.
 
 ## Prerequisites
 
-- .NET 8.0 SDK or later
+- .NET 11 SDK or later (only needed to build from source; prebuilt releases are self-contained)
 - An Unsplash API access key ([Get one here](https://unsplash.com/developers))
 
 ## Configuration
@@ -85,10 +86,33 @@ The application expects the following configuration:
 }
 ```
 
-- **BaseUrl**: The Unsplash API base URL (already configured in `appsettings.json`)
+- **BaseUrl**: The Unsplash API base URL (preset to `https://api.unsplash.com/` in `appsettings.json`)
 - **ClientId**: Your Unsplash API access key (must be configured using one of the methods above)
 
-## Building and Running
+## Installation
+
+### Option A: Download a prebuilt release (recommended)
+
+Self-contained single-file builds are published for Windows and Linux, so no .NET runtime is required. On macOS, [build from source](#option-b-build-from-source).
+
+1. Download the latest zip for your platform from the [GitHub Releases](https://github.com/justinmstuart/image-mcp/releases/latest) page (or from a manual run of the **Build Release** workflow in GitHub Actions):
+   - Windows (x64): `image-mcp-win-x64.zip`
+   - Windows (ARM64): `image-mcp-win-arm64.zip`
+   - Linux (x64): `image-mcp-linux-x64.zip`
+   - Linux (ARM64): `image-mcp-linux-arm64.zip`
+2. Extract the archive to a folder you want to keep the server in (for example `C:\Tools\image-mcp\` or `~/tools/image-mcp/`).
+3. The extracted folder contains the `image-mcp` executable and an `appsettings.json` with the Unsplash `BaseUrl` preset and a placeholder `ClientId`. Replace the placeholder in `appsettings.json` or leave it and pass `ImageApi__ClientId` through your MCP client's `env` block (see [Configure Your MCP Client](#configure-your-mcp-client)).
+4. On Linux, make the binary executable after extracting:
+
+   ```bash
+   chmod +x ./image-mcp
+   ```
+
+5. Configure your MCP client to run the downloaded executable (see [Configure Your MCP Client](#configure-your-mcp-client)).
+
+Release builds are produced by pushing a `v*` tag or running the **Build Release** workflow manually. Each zip contains the executable, its symbols file, and `appsettings.json`.
+
+### Option B: Build from source
 
 1. Clone the repository
 2. Configure your Unsplash API key using one of the methods above
@@ -100,6 +124,8 @@ The application expects the following configuration:
    ```bash
    dotnet run
    ```
+
+For a source checkout, copy `appsettings.example.json` to `appsettings.json` (or set `ImageApi__BaseUrl`) so the Unsplash base URL is configured; `appsettings.json` is gitignored.
 
 ## Configure Your MCP Client
 
