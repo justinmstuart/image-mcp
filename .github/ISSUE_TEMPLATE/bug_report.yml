@@ -1,0 +1,57 @@
+name: Bug report
+description: Something in image-mcp is not working as documented.
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a problem with image-mcp. Include exact commands,
+        inputs, and error output so it can be reproduced quickly.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What happened, and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the exact steps or commands that trigger the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output or error text
+      description: Paste the relevant terminal output, HTTP response, logs, or stack trace.
+      render: shell
+    validations:
+      required: false
+  - type: dropdown
+    id: install
+    attributes:
+      label: How are you running it?
+      options:
+        - dotnet run from source
+        - Prebuilt release download
+        - Other or not sure
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS and runtime versions relevant to this project.
+      placeholder: "e.g. Ubuntu 24.04, .NET 11 SDK, Claude Desktop"
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else?
+      description: Additional context, config snippets (redact secrets), or screenshots.
+    validations:
+      required: false
