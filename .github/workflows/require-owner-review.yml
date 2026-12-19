@@ -1,0 +1,61 @@
+name: Require owner review for external PRs
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  pull_request_review:
+    types: [submitted, dismissed, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  owner-review-gate:
+    name: owner-review-gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check review requirement
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const requiredReviewer = 'justinmstuart';
+            const pr = context.payload.pull_request;
+
+            if (!pr) {
+              core.info('No pull_request payload found; skipping gate.');
+              return;
+            }
+
+            const author = (pr.user?.login ?? '').toLowerCase();
+            const reviewer = requiredReviewer.toLowerCase();
+
+            if (author === reviewer) {
+              core.info(`PR author is ${pr.user.login}; no owner review required.`);
+              return;
+            }
+
+            const reviews = await github.paginate(github.rest.pulls.listReviews, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number,
+              per_page: 100,
+            });
+
+            // Keep the latest review state per reviewer.
+            const latestByUser = new Map();
+            for (const review of reviews) {
+              const login = review.user?.login?.toLowerCase();
+              if (!login) continue;
+              latestByUser.set(login, review.state);
+            }
+
+            const latestState = latestByUser.get(reviewer);
+            if (latestState === 'APPROVED') {
+              core.info(`Approved review from ${requiredReviewer} found.`);
+              return;
+            }
+
+            core.setFailed(
+              `PR author is ${pr.user.login}. An APPROVED review from ${requiredReviewer} is required before merge (latest state: ${latestState ?? 'none'}).`
+            );
