@@ -101,6 +101,48 @@ The application expects the following configuration:
    dotnet run
    ```
 
+## Configure Your MCP Client
+
+Add the server to your MCP client configuration. Use absolute paths so the client can start the server regardless of its working directory, and pass `ImageApi__ClientId` through the client's `env` block (or configure it in `appsettings.json` beside the executable).
+
+**Using `dotnet run` (source checkout):**
+
+```json
+{
+  "mcpServers": {
+    "image-search": {
+      "command": "dotnet",
+      "args": [
+        "run",
+        "--project",
+        "/absolute/path/to/image-mcp/image-mcp.csproj"
+      ],
+      "env": {
+        "ImageApi__ClientId": "your-unsplash-api-key"
+      }
+    }
+  }
+}
+```
+
+**Using a built executable:**
+
+```json
+{
+  "mcpServers": {
+    "image-search": {
+      "command": "/absolute/path/to/image-mcp",
+      "args": [],
+      "env": {
+        "ImageApi__ClientId": "your-unsplash-api-key"
+      }
+    }
+  }
+}
+```
+
+Restart your MCP client after updating the configuration. For Claude Desktop, edit `claude_desktop_config.json` (`%APPDATA%\Claude\` on Windows, `~/Library/Application Support/Claude/` on macOS, `~/.config/Claude/` on Linux).
+
 ## CLI Mode (Basic)
 
 This project also supports a basic CLI command for one-shot searches.
@@ -150,3 +192,11 @@ Claude and other LLM clients choose which tool to invoke based on the tool's `De
 - That it should be preferred over web search for image-related requests
 
 If you observe Claude defaulting to web search instead of this tool, verify that the MCP server is connected and that the tool description is visible to the model via `tools/list`.
+
+## Contributing
+
+Contributions are welcome! Please open an issue or pull request to discuss significant changes.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
