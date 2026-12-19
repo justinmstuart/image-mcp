@@ -7,6 +7,19 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <UserSecretsId>image-mcp-unsplash-api</UserSecretsId>
+
+    <!-- .NET tool packaging: enables a one-line dotnet CLI install of this MCP server -->
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>image-mcp</ToolCommandName>
+    <PackageId>image-mcp</PackageId>
+    <Authors>justinmstuart</Authors>
+    <Description>MCP server that lets AI assistants search and fetch images from Unsplash.</Description>
+    <PackageTags>mcp;model-context-protocol;images;unsplash;search;ai;dotnet</PackageTags>
+    <PackageProjectUrl>https://github.com/justinmstuart/image-mcp</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/justinmstuart/image-mcp</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
 
   <ItemGroup>
@@ -28,7 +41,13 @@
   <ItemGroup>
     <None Update="appsettings.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <!-- Local appsettings.json is gitignored and may hold an API key; never include it in published/packed output. -->
+      <CopyToPublishDirectory>Never</CopyToPublishDirectory>
     </None>
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
   </ItemGroup>
 
 </Project>
