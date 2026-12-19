@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d1526"/>
+      <stop offset="1" stop-color="#090e1a"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.22" cy="0.18" r="0.9">
+      <stop offset="0" stop-color="#14b8a6" stop-opacity="0.12"/>
+      <stop offset="0.5" stop-color="#14b8a6" stop-opacity="0.04"/>
+      <stop offset="1" stop-color="#14b8a6" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Layout note: keep all content within x=150..1130. GitHub's settings preview
+       center-crops a 2:1 image to about 1.61:1, hiding x<124 and x>1156. -->
+
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <rect width="1280" height="640" fill="url(#glow)"/>
+
+  <!-- left text block -->
+  <rect x="150" y="140" width="172" height="42" rx="21" fill="none" stroke="#2dd4bf" stroke-width="2"/>
+  <text x="236" y="168" text-anchor="middle" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="700" letter-spacing="2" fill="#2dd4bf">MCP SERVER</text>
+
+  <text x="146" y="272" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="92" font-weight="800" fill="#f8fafc">image-mcp</text>
+  <rect x="152" y="304" width="132" height="8" rx="4" fill="#2dd4bf"/>
+
+  <text x="150" y="368" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="30" font-weight="600" fill="#cbd5e1">Image search for your AI assistant</text>
+  <text x="150" y="412" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="24" fill="#94a3b8">Unsplash photos &#183; one search_images tool</text>
+  <text x="150" y="452" font-family="'Cascadia Code', Consolas, 'SF Mono', Menlo, monospace" font-size="24" fill="#2dd4bf" opacity="0.9">github.com/justinmstuart/image-mcp</text>
+
+  <!-- terminal tool result card -->
+  <rect x="730" y="130" width="400" height="400" rx="16" fill="#101a30" stroke="#1f2b47" stroke-width="2"/>
+  <line x1="730" y1="188" x2="1130" y2="188" stroke="#1f2b47" stroke-width="2"/>
+  <circle cx="760" cy="159" r="7" fill="#ff5f57"/>
+  <circle cx="784" cy="159" r="7" fill="#febc2e"/>
+  <circle cx="808" cy="159" r="7" fill="#28c840"/>
+  <text x="840" y="166" font-family="'Cascadia Code', Consolas, 'SF Mono', Menlo, monospace" font-size="16" fill="#64748b">image-mcp &#8212; search_images</text>
+
+  <text x="760" y="226" font-family="'Cascadia Code', Consolas, 'SF Mono', Menlo, monospace" font-size="15" fill="#4ade80">&gt;</text>
+  <text x="778" y="226" font-family="'Cascadia Code', Consolas, 'SF Mono', Menlo, monospace" font-size="15" fill="#e2e8f0">Find a photo of a misty</text>
+  <text x="778" y="250" font-family="'Cascadia Code', Consolas, 'SF Mono', Menlo, monospace" font-size="15" fill="#e2e8f0">mountain sunrise</text>
+
+  <text x="760" y="296" font-family="'Cascadia Code', Consolas, 'SF Mono', Menlo, monospace" font-size="15" fill="#c4b5fd">tools/call search_images</text>
+  <text x="760" y="320" font-family="'Cascadia Code', Consolas, 'SF Mono', Menlo, monospace" font-size="14" fill="#93c5fd">{"query":"misty mountain sunrise"}</text>
+
+  <text x="760" y="366" font-family="'Cascadia Code', Consolas, 'SF Mono', Menlo, monospace" font-size="15" fill="#4ade80">10 results</text>
+  <text x="760" y="398" font-family="'Cascadia Code', Consolas, 'SF Mono', Menlo, monospace" font-size="15" fill="#e2e8f0">"Orange clouds over mountains"</text>
+  <text x="760" y="426" font-family="'Cascadia Code', Consolas, 'SF Mono', Menlo, monospace" font-size="14" fill="#94a3b8">alt: landscape photography of</text>
+  <text x="760" y="448" font-family="'Cascadia Code', Consolas, 'SF Mono', Menlo, monospace" font-size="14" fill="#94a3b8">     mountains with cloudy skies</text>
+  <text x="760" y="470" font-family="'Cascadia Code', Consolas, 'SF Mono', Menlo, monospace" font-size="14" fill="#94a3b8">     during golden hour</text>
+
+  <rect x="760" y="496" width="11" height="20" fill="#4ade80"/>
+</svg>

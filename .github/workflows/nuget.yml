@@ -1,0 +1,159 @@
+name: Publish NuGet tool
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_version:
+        description: "Version to publish from this branch (e.g. 1.0.0). Leave empty to only pack a CI build."
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  pack-and-publish:
+    name: Pack and publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Determine version
+        id: version
+        shell: bash
+        env:
+          PUBLISH_VERSION: ${{ inputs.publish_version }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            publish=true
+          elif [[ -n "${PUBLISH_VERSION:-}" ]]; then
+            version="${PUBLISH_VERSION#v}"
+            publish=true
+          else
+            version="0.0.0-ci${GITHUB_RUN_NUMBER}"
+            publish=false
+          fi
+          echo "Packing ${version} (publish=${publish})"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
+
+      - name: Pack
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          dotnet pack image-mcp.csproj -c Release -p:Version="$VERSION" -o dist
+          ls -la dist
+
+      - name: Verify package excludes local config
+        shell: bash
+        run: |
+          set -euo pipefail
+          if unzip -l dist/*.nupkg | grep -q 'appsettings'; then
+            echo "Package unexpectedly contains appsettings*.json" >&2
+            exit 1
+          fi
+          echo "Package contains no appsettings files."
+
+      - name: Smoke test the packed tool
+        if: steps.version.outputs.publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet tool install image-mcp --tool-path ./tools --add-source ./dist
+          ./tools/image-mcp --version
+          ./tools/image-mcp --help > /dev/null
+
+          cat > unsplash_stub.py <<'PY'
+          import http.server
+          import json
+
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  payload = {
+                      "results": [
+                          {
+                              "id": "smoke123",
+                              "urls": {
+                                  "raw": "https://example.com/raw.jpg",
+                                  "full": "https://example.com/full.jpg",
+                                  "regular": "https://example.com/regular.jpg",
+                                  "small": "https://example.com/small.jpg",
+                                  "thumb": "https://example.com/thumb.jpg",
+                              },
+                              "description": "Smoke test image",
+                              "alt_description": "Smoke test alt",
+                              "width": 800,
+                              "height": 600,
+                              "created_at": "2024-01-01T00:00:00Z",
+                              "updated_at": "2024-01-01T00:00:00Z",
+                          }
+                      ]
+                  }
+                  body = json.dumps(payload).encode()
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+
+              def log_message(self, format, *args):
+                  pass
+
+          server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+          print(server.server_address[1], flush=True)
+          server.serve_forever()
+          PY
+          python3 unsplash_stub.py > stub.port &
+          STUB_PID=$!
+          trap 'kill "$STUB_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 50); do
+            if [[ -s stub.port ]]; then break; fi
+            sleep 0.1
+          done
+          PORT="$(cat stub.port)"
+          test -n "$PORT"
+          export ImageApi__BaseUrl="http://127.0.0.1:${PORT}/"
+          export ImageApi__ClientId="smoke-test-client-id"
+
+          ./tools/image-mcp search "nature" > search-output.json
+          python3 - <<'PY'
+          import json
+          with open("search-output.json", encoding="utf-8") as f:
+              data = json.load(f)
+          assert isinstance(data, list) and data, data
+          assert data[0]["description"] == "Smoke test image", data
+          assert data[0]["altDescription"] == "Smoke test alt", data
+          assert data[0]["urls"]["regular"] == "https://example.com/regular.jpg", data
+          print("CLI search returned the expected JSON.")
+          PY
+
+          ( echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"0.0.0"}}}'; sleep 10 ) | timeout 60 ./tools/image-mcp > response.jsonl || true
+          grep -q '"jsonrpc"' response.jsonl
+          grep -q '"serverInfo"' response.jsonl
+          echo "Installed tool answered the MCP initialize handshake."
+
+      - name: NuGet login (OIDC to short-lived API key)
+        if: steps.version.outputs.publish == 'true'
+        id: nuget-login
+        uses: NuGet/login@v1
+        with:
+          user: justinmstuart
+
+      - name: Publish to NuGet.org
+        if: steps.version.outputs.publish == 'true'
+        run: dotnet nuget push "dist/*.nupkg" --api-key "${{ steps.nuget-login.outputs.NUGET_API_KEY }}" --source https://api.nuget.org/v3/index.json --skip-duplicate
