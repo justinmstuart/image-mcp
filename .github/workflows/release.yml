@@ -38,8 +38,21 @@ jobs:
       - name: Restore dependencies
         run: dotnet restore image-mcp.sln
 
+      - name: Determine version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="0.0.0-ci${GITHUB_RUN_NUMBER}"
+          fi
+          echo "Stamping version ${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
       - name: Publish
-        run: dotnet publish image-mcp.csproj -c Release -r ${{ matrix.rid }} --self-contained true -p:PublishSingleFile=true -o artifacts/${{ matrix.rid }}
+        run: dotnet publish image-mcp.csproj -c Release -r ${{ matrix.rid }} --self-contained true -p:PublishSingleFile=true -p:Version=${{ steps.version.outputs.version }} -o artifacts/${{ matrix.rid }}
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
