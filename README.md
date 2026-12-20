@@ -170,7 +170,7 @@ dotnet run -- --version
 dotnet run -- --help
 ```
 
-- Search output is printed as JSON to stdout.
+- Search output is printed as JSON to stdout using the tool's default options (10 results with `regular` and `thumb` URLs).
 - Command errors are written to stderr and return a non-zero exit code.
 - Running without arguments starts the MCP server mode.
 
@@ -178,24 +178,22 @@ dotnet run -- --help
 
 **Prompt:** "Find a photo of a misty mountain sunrise"
 
-Trimmed `search_images` response (one of 10 results; URL query strings abbreviated for readability):
+Trimmed `search_images` response with default options (one of 10 results; URL query strings abbreviated for readability). By default each result includes only the `regular` and `thumb` URL variants, and fields with no value are omitted:
 
 ```json
 [
   {
     "urls": {
-      "raw": "https://images.unsplash.com/photo-1444090542259-0af8fa96557e?ixid=...",
-      "full": "https://images.unsplash.com/photo-1444090542259-0af8fa96557e?crop=entropy&cs=srgb&...",
       "regular": "https://images.unsplash.com/photo-1444090542259-0af8fa96557e?crop=entropy&cs=tinysrgb&...&w=1080",
-      "small": "https://images.unsplash.com/photo-1444090542259-0af8fa96557e?...&w=400",
       "thumb": "https://images.unsplash.com/photo-1444090542259-0af8fa96557e?...&w=200"
     },
     "description": "Orange clouds over mountains",
-    "altDescription": "landscape photography of mountains with cloudy skies during golden hour",
-    "error": null
+    "altDescription": "landscape photography of mountains with cloudy skies during golden hour"
   }
 ]
 ```
+
+Pass `includeAllUrls: true` to return all five Unsplash URL variants (`raw`, `full`, `regular`, `small`, `thumb`), or `perPage` (1–30) to change the number of results.
 
 ## Configuration
 
@@ -286,6 +284,9 @@ The application expects the following configuration:
 ## Tools Available
 
 - **search_images**: Search for images, photos, or pictures using the Unsplash API. Returns an array of image results with URLs and descriptions.
+  - `query` (string, required): The search query describing the images to find.
+  - `perPage` (integer, optional, default `10`, range 1–30): Number of results to return. The tool description tells models to use a small value (1–3) when only one image or a few options are needed, since every result costs model context.
+  - `includeAllUrls` (boolean, optional, default `false`): When `false`, each result includes only the `regular` (1080px-wide) and `thumb` (200px) URL variants. Set to `true` to return all five Unsplash URL variants (`raw`, `full`, `regular`, `small`, `thumb`).
 
 ## Claude Tool Selection
 

@@ -29,33 +29,33 @@ public class ImageSearchToolsTests
             ClientId = clientId
         });
 
+    private const string SingleResultJson = """
+        {
+          "results": [
+            {
+              "id": "abc123",
+              "urls": {
+                "raw": "https://example.com/raw",
+                "full": "https://example.com/full",
+                "regular": "https://example.com/regular",
+                "small": "https://example.com/small",
+                "thumb": "https://example.com/thumb"
+              },
+              "description": "A test image",
+              "alt_description": "Test alt",
+              "width": 800,
+              "height": 600,
+              "created_at": "2024-01-01T00:00:00Z",
+              "updated_at": "2024-01-01T00:00:00Z"
+            }
+          ]
+        }
+        """;
+
     [Fact]
     public async Task SearchImages_ReturnsResults_WhenApiResponseHasResults()
     {
-        const string json = """
-            {
-              "results": [
-                {
-                  "id": "abc123",
-                  "urls": {
-                    "raw": "https://example.com/raw",
-                    "full": "https://example.com/full",
-                    "regular": "https://example.com/regular",
-                    "small": "https://example.com/small",
-                    "thumb": "https://example.com/thumb"
-                  },
-                  "description": "A test image",
-                  "alt_description": "Test alt",
-                  "width": 800,
-                  "height": 600,
-                  "created_at": "2024-01-01T00:00:00Z",
-                  "updated_at": "2024-01-01T00:00:00Z"
-                }
-              ]
-            }
-            """;
-
-        var client = CreateFakeHttpClient(json);
+        var client = CreateFakeHttpClient(SingleResultJson);
         var options = CreateOptions();
 
         var results = await ImageSearchTools.SearchImages(client, options, "nature");
@@ -64,12 +64,128 @@ public class ImageSearchToolsTests
         Assert.Single(list);
         Assert.Equal("A test image", list[0].Description);
         Assert.Equal("Test alt", list[0].AltDescription);
-        Assert.Equal("https://example.com/regular", list[0].Urls.Regular);
-        Assert.Equal("https://example.com/raw", list[0].Urls.Raw);
-        Assert.Equal("https://example.com/full", list[0].Urls.Full);
-        Assert.Equal("https://example.com/small", list[0].Urls.Small);
-        Assert.Equal("https://example.com/thumb", list[0].Urls.Thumb);
+        Assert.Equal("https://example.com/regular", list[0].Urls!.Regular);
+        Assert.Equal("https://example.com/thumb", list[0].Urls!.Thumb);
         Assert.Null(list[0].Error);
+    }
+
+    [Fact]
+    public async Task SearchImages_TrimsUrlVariants_ByDefault()
+    {
+        var client = CreateFakeHttpClient(SingleResultJson);
+        var options = CreateOptions();
+
+        var results = await ImageSearchTools.SearchImages(client, options, "nature");
+
+        var urls = Assert.Single(results).Urls;
+        Assert.NotNull(urls);
+        Assert.Null(urls!.Raw);
+        Assert.Null(urls.Full);
+        Assert.Null(urls.Small);
+        Assert.Equal("https://example.com/regular", urls.Regular);
+        Assert.Equal("https://example.com/thumb", urls.Thumb);
+    }
+
+    [Fact]
+    public async Task SearchImages_ReturnsAllUrlVariants_WhenIncludeAllUrls()
+    {
+        var client = CreateFakeHttpClient(SingleResultJson);
+        var options = CreateOptions();
+
+        var results = await ImageSearchTools.SearchImages(client, options, "nature", includeAllUrls: true);
+
+        var urls = Assert.Single(results).Urls;
+        Assert.NotNull(urls);
+        Assert.Equal("https://example.com/raw", urls!.Raw);
+        Assert.Equal("https://example.com/full", urls.Full);
+        Assert.Equal("https://example.com/regular", urls.Regular);
+        Assert.Equal("https://example.com/small", urls.Small);
+        Assert.Equal("https://example.com/thumb", urls.Thumb);
+    }
+
+    [Fact]
+    public async Task SearchImages_SerializesTrimmedUrls_WithoutEmptyPlaceholders()
+    {
+        var client = CreateFakeHttpClient(SingleResultJson);
+        var options = CreateOptions();
+
+        var results = (await ImageSearchTools.SearchImages(client, options, "nature")).ToList();
+        var json = System.Text.Json.JsonSerializer.Serialize(results, image_mcp.Utils.ProgramUtils.ToolSerializerOptions);
+
+        Assert.Contains("\"regular\":\"https://example.com/regular\"", json);
+        Assert.Contains("\"thumb\":\"https://example.com/thumb\"", json);
+        Assert.DoesNotContain("raw", json);
+        Assert.DoesNotContain("full", json);
+        Assert.DoesNotContain("small", json);
+    }
+
+    [Fact]
+    public async Task SearchImages_ForwardsPerPage_ToApiQuery()
+    {
+        HttpRequestMessage? capturedRequest = null;
+        var handler = new FakeHttpMessageHandler(req =>
+        {
+            capturedRequest = req;
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"results": []}""", System.Text.Encoding.UTF8, "application/json")
+            };
+        });
+        var client = new HttpClient(handler) { BaseAddress = new Uri("https://api.unsplash.com/") };
+        var options = CreateOptions();
+
+        await ImageSearchTools.SearchImages(client, options, "nature", perPage: 3);
+
+        Assert.NotNull(capturedRequest);
+        Assert.Contains("per_page=3", capturedRequest!.RequestUri!.Query);
+    }
+
+    [Fact]
+    public async Task SearchImages_UsesDefaultPerPage_Ten()
+    {
+        HttpRequestMessage? capturedRequest = null;
+        var handler = new FakeHttpMessageHandler(req =>
+        {
+            capturedRequest = req;
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"results": []}""", System.Text.Encoding.UTF8, "application/json")
+            };
+        });
+        var client = new HttpClient(handler) { BaseAddress = new Uri("https://api.unsplash.com/") };
+        var options = CreateOptions();
+
+        await ImageSearchTools.SearchImages(client, options, "nature");
+
+        Assert.NotNull(capturedRequest);
+        Assert.Contains($"per_page={ImageSearchTools.DefaultPerPage}", capturedRequest!.RequestUri!.Query);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    [InlineData(31)]
+    public async Task SearchImages_ReturnsError_WhenPerPageOutOfRange(int perPage)
+    {
+        HttpRequestMessage? capturedRequest = null;
+        var handler = new FakeHttpMessageHandler(req =>
+        {
+            capturedRequest = req;
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"results": []}""", System.Text.Encoding.UTF8, "application/json")
+            };
+        });
+        var client = new HttpClient(handler) { BaseAddress = new Uri("https://api.unsplash.com/") };
+        var options = CreateOptions();
+
+        var list = (await ImageSearchTools.SearchImages(client, options, "nature", perPage)).ToList();
+
+        var result = Assert.Single(list);
+        Assert.StartsWith("Error:", result.Error);
+        Assert.Contains($"between 1 and {ImageSearchTools.MaxPerPage}", result.Error);
+        Assert.Null(result.Urls);
+        Assert.Null(capturedRequest);
     }
 
     [Fact]
@@ -153,7 +269,7 @@ public class ImageSearchToolsTests
         var list = results.ToList();
         Assert.Single(list);
         Assert.NotNull(list[0].Error);
-        Assert.Empty(list[0].Urls.Raw);
+        Assert.Null(list[0].Urls);
     }
 
     [Fact]

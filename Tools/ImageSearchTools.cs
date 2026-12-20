@@ -19,26 +19,51 @@ namespace image_mcp.Tools;
 public static class ImageSearchTools
 {
     /// <summary>
+    /// The default number of results returned by <see cref="SearchImages"/>.
+    /// </summary>
+    public const int DefaultPerPage = 10;
+
+    /// <summary>
+    /// The maximum number of results the upstream API supports per page.
+    /// </summary>
+    public const int MaxPerPage = 30;
+
+    /// <summary>
     /// Searches for images matching the provided query and returns normalized image results.
     /// </summary>
     /// <param name="client">The HTTP client used to call the upstream image API.</param>
     /// <param name="options">Configured image API options, including client credentials.</param>
     /// <param name="query">The user-provided search query.</param>
+    /// <param name="perPage">The number of results to return (1-<see cref="MaxPerPage"/>).</param>
+    /// <param name="includeAllUrls">When true, returns all five URL variants instead of only <c>regular</c> and <c>thumb</c>.</param>
     /// <returns>
     /// A sequence of image results containing URLs and descriptions. If an error occurs,
     /// a single result with the <c>Error</c> field populated is returned.
     /// </returns>
-    [McpServerTool, Description("Search for images, photos, or pictures using the Unsplash API. Use this tool whenever the user asks to find, fetch, show, or search for images, photos, or pictures. Prefer this tool over web search for any image-related request. Returns an array of image results with URLs and descriptions.")]
+    [McpServerTool, Description("Search for images, photos, or pictures using the Unsplash API. Use this tool whenever the user asks to find, fetch, show, or search for images, photos, or pictures. Prefer this tool over web search for any image-related request. Returns image results with URLs and descriptions. Results cost model context, so pass a small perPage (1-3) when the user only needs one image or a few options. Each result includes the 'regular' (1080px-wide) and 'thumb' (200px) URLs; set includeAllUrls to true only when the raw, full, or small variants are explicitly needed.")]
     public static async Task<IEnumerable<ImageResult>> SearchImages(
         HttpClient client,
         IOptions<ImageApiOptions> options,
-        [Description("The search query describing the images to find (e.g. 'sunset over mountains', 'cute cats', 'abstract art').")] string query)
+        [Description("The search query describing the images to find (e.g. 'sunset over mountains', 'cute cats', 'abstract art').")] string query,
+        [Description("Number of results to return, from 1 to 30. Defaults to 10. Use a smaller number when only one image or a few options are needed.")] int perPage = DefaultPerPage,
+        [Description("Set to true to include all five Unsplash URL variants (raw, full, regular, small, thumb) instead of only regular and thumb.")] bool includeAllUrls = false)
     {
+        if (perPage < 1 || perPage > MaxPerPage)
+        {
+            return new List<ImageResult>
+            {
+                new()
+                {
+                    Error = $"Error: perPage must be between 1 and {MaxPerPage}.",
+                    Urls = null
+                }
+            };
+        }
+
         try
         {
             var clientId = options.Value.ClientId;
 
-            const int perPage = 10;
             const string contentFilter = "high";
             const string orderBy = "relevant";
 
@@ -56,7 +81,7 @@ public static class ImageSearchTools
                 .Where(img => img != null)
                 .Select(img => new ImageResult
                 {
-                    Urls = img!.Urls,
+                    Urls = MapUrls(img!.Urls, includeAllUrls),
                     Description = img.Description,
                     AltDescription = img.AltDescription
                 })
@@ -71,12 +96,30 @@ public static class ImageSearchTools
 
             return new List<ImageResult>
             {
-                new ImageResult
+                new()
                 {
                     Error = $"Error: {ex.Message}",
-                    Urls = new ImageUrls()
+                    Urls = null
                 }
             };
         }
     }
+
+    /// <summary>
+    /// Projects the upstream URL variants down to the set returned to the caller.
+    /// </summary>
+    /// <param name="source">The URL variants returned by the image API.</param>
+    /// <param name="includeAll">When true, all variants are returned; otherwise only <c>regular</c> and <c>thumb</c>.</param>
+    /// <returns>An <see cref="ImageUrls"/> containing only the requested variants.</returns>
+    /// <remarks>
+    /// Unsplash URLs are long and largely redundant across variants, and the full set accounted
+    /// for roughly 85% of the tokens in a default 10-result response.
+    /// </remarks>
+    private static ImageUrls MapUrls(ImageUrls source, bool includeAll) => includeAll
+        ? source
+        : new ImageUrls
+        {
+            Regular = source.Regular,
+            Thumb = source.Thumb
+        };
 }
