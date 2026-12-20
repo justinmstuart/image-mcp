@@ -2,6 +2,7 @@ using System.IO.Pipelines;
 using System.Net;
 
 using image_mcp.Options;
+using image_mcp.Utils;
 
 using Xunit;
 
@@ -30,7 +31,7 @@ public class McpServerIntegrationTests : IAsyncDisposable
     {
         var services = new ServiceCollection();
         services.AddMcpServer()
-            .WithToolsFromAssembly(typeof(ImageSearchTools).Assembly);
+            .WithToolsFromAssembly(typeof(ImageSearchTools).Assembly, ProgramUtils.ToolSerializerOptions);
         services.AddSingleton(httpClient);
         services.AddOptions<ImageApiOptions>()
             .Configure(opts =>
@@ -118,6 +119,53 @@ public class McpServerIntegrationTests : IAsyncDisposable
         Assert.NotNull(result);
         Assert.NotEqual(true, result.IsError);
         Assert.NotEmpty(result.Content);
+    }
+
+    [Fact]
+    public async Task CallSearchImages_ReturnsCompactPayload_WithoutHtmlEscapingOrNulls()
+    {
+        const string json = """
+            {
+              "results": [
+                {
+                  "id": "abc123",
+                  "urls": {
+                    "raw": "https://example.com/raw?a=1&b=2",
+                    "full": "https://example.com/full?a=1&b=2",
+                    "regular": "https://example.com/regular?a=1&b=2",
+                    "small": "https://example.com/small?a=1&b=2",
+                    "thumb": "https://example.com/thumb?a=1&b=2"
+                  },
+                  "description": null,
+                  "alt_description": "Nature photo",
+                  "width": 1200,
+                  "height": 800,
+                  "created_at": "2024-01-01T00:00:00Z",
+                  "updated_at": "2024-01-01T00:00:00Z"
+                }
+              ]
+            }
+            """;
+
+        var handler = new FakeHttpMessageHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json")
+            });
+        var httpClient = new HttpClient(handler) { BaseAddress = new Uri("https://api.unsplash.com/") };
+        var client = await SetupAsync(httpClient);
+
+        var result = await client.CallToolAsync(
+            "search_images",
+            new Dictionary<string, object?> { ["query"] = "nature" });
+
+        var text = result.Content.OfType<TextContentBlock>().Single().Text;
+
+        Assert.Contains("\"raw\":\"https://example.com/raw?a=1&b=2\"", text);
+        Assert.DoesNotContain(@"\u0026", text);
+        Assert.Contains("\"altDescription\":\"Nature photo\"", text);
+        Assert.DoesNotContain("\"description\"", text);
+        Assert.DoesNotContain("\"error\"", text);
     }
 
     [Fact]
