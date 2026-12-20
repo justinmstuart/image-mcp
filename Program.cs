@@ -1,4 +1,5 @@
 ﻿using image_mcp.Cli;
+using image_mcp.Tools;
 using image_mcp.Utils;
 
 using Microsoft.Extensions.DependencyInjection;
@@ -23,7 +24,7 @@ ProgramUtils.ConfigureSharedServices(builder);
 
 builder.Services.AddMcpServer()
     .WithStdioServerTransport()
-    .WithToolsFromAssembly();
+    .WithToolsFromAssembly(typeof(ImageSearchTools).Assembly, ProgramUtils.ToolSerializerOptions);
 
 var mcpApp = builder.Build();
 
