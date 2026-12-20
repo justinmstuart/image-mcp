@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 using image_mcp.Options;
 using image_mcp.Tools;
@@ -94,6 +95,7 @@ public static class CliRunner
         var json = JsonSerializer.Serialize(results, new JsonSerializerOptions
         {
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
             WriteIndented = true
         });
 

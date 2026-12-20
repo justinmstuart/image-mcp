@@ -161,11 +161,103 @@ public class McpServerIntegrationTests : IAsyncDisposable
 
         var text = result.Content.OfType<TextContentBlock>().Single().Text;
 
-        Assert.Contains("\"raw\":\"https://example.com/raw?a=1&b=2\"", text);
+        Assert.Contains("\"regular\":\"https://example.com/regular?a=1&b=2\"", text);
+        Assert.Contains("\"thumb\":\"https://example.com/thumb?a=1&b=2\"", text);
         Assert.DoesNotContain(@"\u0026", text);
+        Assert.DoesNotContain("\"raw\"", text);
+        Assert.DoesNotContain("\"full\"", text);
+        Assert.DoesNotContain("\"small\"", text);
         Assert.Contains("\"altDescription\":\"Nature photo\"", text);
         Assert.DoesNotContain("\"description\"", text);
         Assert.DoesNotContain("\"error\"", text);
+    }
+
+    [Fact]
+    public async Task CallSearchImages_ReturnsAllUrlVariants_WhenIncludeAllUrls_ViaProtocol()
+    {
+        const string json = """
+            {
+              "results": [
+                {
+                  "id": "abc123",
+                  "urls": {
+                    "raw": "https://example.com/raw",
+                    "full": "https://example.com/full",
+                    "regular": "https://example.com/regular",
+                    "small": "https://example.com/small",
+                    "thumb": "https://example.com/thumb"
+                  },
+                  "description": "Nature photo",
+                  "alt_description": "Green forest",
+                  "width": 1200,
+                  "height": 800,
+                  "created_at": "2024-01-01T00:00:00Z",
+                  "updated_at": "2024-01-01T00:00:00Z"
+                }
+              ]
+            }
+            """;
+
+        var handler = new FakeHttpMessageHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json")
+            });
+        var httpClient = new HttpClient(handler) { BaseAddress = new Uri("https://api.unsplash.com/") };
+        var client = await SetupAsync(httpClient);
+
+        var result = await client.CallToolAsync(
+            "search_images",
+            new Dictionary<string, object?> { ["query"] = "nature", ["includeAllUrls"] = true });
+
+        var text = result.Content.OfType<TextContentBlock>().Single().Text;
+
+        Assert.Contains("\"raw\":\"https://example.com/raw\"", text);
+        Assert.Contains("\"full\":\"https://example.com/full\"", text);
+        Assert.Contains("\"small\":\"https://example.com/small\"", text);
+    }
+
+    [Fact]
+    public async Task CallSearchImages_ForwardsPerPage_ViaProtocol()
+    {
+        HttpRequestMessage? capturedRequest = null;
+        var handler = new FakeHttpMessageHandler(req =>
+        {
+            capturedRequest = req;
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"results": []}""", System.Text.Encoding.UTF8, "application/json")
+            };
+        });
+        var httpClient = new HttpClient(handler) { BaseAddress = new Uri("https://api.unsplash.com/") };
+        var client = await SetupAsync(httpClient);
+
+        await client.CallToolAsync(
+            "search_images",
+            new Dictionary<string, object?> { ["query"] = "nature", ["perPage"] = 2 });
+
+        Assert.NotNull(capturedRequest);
+        Assert.Contains("per_page=2", capturedRequest!.RequestUri!.Query);
+    }
+
+    [Fact]
+    public async Task CallSearchImages_ReturnsErrorContent_WhenPerPageOutOfRange_ViaProtocol()
+    {
+        var handler = new FakeHttpMessageHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"results": []}""", System.Text.Encoding.UTF8, "application/json")
+            });
+        var httpClient = new HttpClient(handler) { BaseAddress = new Uri("https://api.unsplash.com/") };
+        var client = await SetupAsync(httpClient);
+
+        var result = await client.CallToolAsync(
+            "search_images",
+            new Dictionary<string, object?> { ["query"] = "nature", ["perPage"] = 99 });
+
+        var text = result.Content.OfType<TextContentBlock>().Single().Text;
+
+        Assert.Contains("perPage must be between 1 and 30", text);
     }
 
     [Fact]
