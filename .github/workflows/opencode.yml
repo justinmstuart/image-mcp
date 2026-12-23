@@ -17,20 +17,34 @@ env:
   OPENCODE_CLI_LINUX_X64_BASELINE_SHA256: "c25f16a0ccd911d9f84ebb672b6dfb6504479d0458e3238c27840624c17af2a8"
 
 jobs:
-  opencode:
+  agent:
+    # Only the repository owner may trigger a run. Repository collaborators
+    # include read-only and triage-only accounts, so author_association alone
+    # is not a safe write authorization check.
     if: |
       github.event.comment.user.type != 'Bot' &&
-      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+      github.event.comment.author_association == 'OWNER' &&
+      github.event.comment.user.login == github.repository_owner &&
       (contains(github.event.comment.body, '/opencode') || contains(github.event.comment.body, '/oc'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      # The read-only GITHUB_TOKEN is used only before the agent runs. The
-      # write-capable OpenCode App token is minted after the agent has exited.
-      id-token: write
+      # No id-token or write permissions here. The agent only needs read access
+      # to resolve the target and check out the exact commit.
       contents: read
       issues: read
       pull-requests: read
+    outputs:
+      publish: ${{ steps.finalize.outputs.publish }}
+      is_pr: ${{ steps.preflight.outputs.is_pr }}
+      number: ${{ steps.preflight.outputs.number }}
+      comment_id: ${{ steps.preflight.outputs.comment_id }}
+      read_only: ${{ steps.preflight.outputs.read_only }}
+      base_branch: ${{ steps.resolve.outputs.base_branch }}
+      head_branch: ${{ steps.resolve.outputs.head_branch }}
+      branch: ${{ steps.resolve.outputs.branch }}
+      start_head: ${{ steps.resolve.outputs.start_head }}
+      has_changes: ${{ steps.changes.outputs.has_changes }}
     steps:
       - name: Validate command before any privileged work
         id: preflight
@@ -92,6 +106,8 @@ jobs:
           set -euo pipefail
           base_branch=""
           head_branch=""
+          base_sha=""
+          head_sha=""
           if [ "$IS_PR" = "true" ]; then
             gh pr view "$NUMBER" --json title,body,author,baseRefName,headRefName,headRefOid,state,isCrossRepository,additions,deletions,commits,files,comments,reviews > /tmp/opencode-context.json
             if [ "$(jq -r '.state' /tmp/opencode-context.json)" != "OPEN" ]; then
@@ -106,7 +122,18 @@ jobs:
             fi
             base_branch=$(jq -r '.baseRefName' /tmp/opencode-context.json)
             head_branch=$(jq -r '.headRefName' /tmp/opencode-context.json)
-            gh pr diff "$NUMBER" > /tmp/opencode-pr.diff
+            head_sha=$(jq -r '.headRefOid' /tmp/opencode-context.json)
+            base_sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${base_branch}" --jq '.sha')
+            if [[ ! "$base_sha" =~ ^[0-9a-f]{40}$ ]] || [[ ! "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Could not resolve exact base/head commits for PR #${NUMBER}."
+              exit 1
+            fi
+            # Use exact resolved commits so the context and diff cannot drift
+            # if the PR branch moves while this job runs.
+            gh api -H "Accept: application/vnd.github.v3.diff" \
+              "repos/${GITHUB_REPOSITORY}/compare/${base_sha}...${head_sha}" > /tmp/opencode-pr.diff
+            checkout_sha="$head_sha"
+            branch="$head_branch"
           else
             gh issue view "$NUMBER" --json title,body,author,createdAt,state,comments > /tmp/opencode-context.json
             if [ "$(jq -r '.state' /tmp/opencode-context.json)" != "OPEN" ]; then
@@ -115,12 +142,25 @@ jobs:
               exit 0
             fi
             base_branch=$(gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')
+            base_sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${base_branch}" --jq '.sha')
+            if [[ ! "$base_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Could not resolve the default branch commit for issue #${NUMBER}."
+              exit 1
+            fi
+            checkout_sha="$base_sha"
+            branch="opencode/issue-${NUMBER}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
             : > /tmp/opencode-pr.diff
+          fi
+          if ! git check-ref-format --branch "$branch" >/dev/null 2>&1; then
+            echo "::error::Refusing invalid target branch name."
+            exit 1
           fi
           {
             echo "target_ok=true"
             echo "base_branch=${base_branch}"
             echo "head_branch=${head_branch}"
+            echo "branch=${branch}"
+            echo "start_head=${checkout_sha}"
           } >> "$GITHUB_OUTPUT"
 
           python3 - <<'PY'
@@ -188,7 +228,7 @@ jobs:
               sections += ["<issue>", json.dumps(data, indent=2), "</issue>"]
           sections += [
               "",
-              "User request from an authorized repository collaborator:",
+              "User request from the repository owner:",
               user_prompt,
               "",
               "The repository is checked out at repo/. Shell, subagents, external reads, and network tools are disabled. "
@@ -202,35 +242,18 @@ jobs:
         if: steps.resolve.outputs.target_ok == 'true'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ steps.preflight.outputs.is_pr == 'true' && steps.resolve.outputs.head_branch || steps.resolve.outputs.base_branch }}
+          ref: ${{ steps.resolve.outputs.start_head }}
           path: repo
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Prepare branch
-        id: branch
+      - name: Back up trusted Git metadata
         if: steps.resolve.outputs.target_ok == 'true'
         shell: bash
-        env:
-          IS_PR: ${{ steps.preflight.outputs.is_pr }}
-          NUMBER: ${{ steps.preflight.outputs.number }}
-          HEAD_BRANCH: ${{ steps.resolve.outputs.head_branch }}
         run: |
           set -euo pipefail
-          cd "$GITHUB_WORKSPACE/repo"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          start_head=$(git rev-parse HEAD)
-          if [ "$IS_PR" = "true" ]; then
-            branch="$HEAD_BRANCH"
-          else
-            branch="opencode/issue-${NUMBER}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-            git checkout -b "$branch"
-          fi
-          {
-            echo "start_head=${start_head}"
-            echo "branch=${branch}"
-          } >> "$GITHUB_OUTPUT"
+          tar -C "$GITHUB_WORKSPACE/repo" -cf "$RUNNER_TEMP/trusted-git.tar" .git
+          chmod 0444 "$RUNNER_TEMP/trusted-git.tar"
 
       - name: Install pinned OpenCode
         if: steps.resolve.outputs.target_ok == 'true'
@@ -279,6 +302,9 @@ jobs:
           if [ "$READ_ONLY" != "true" ]; then
             jq '.permissions += [
               { "action": "edit", "resource": "*", "effect": "allow" },
+              { "action": "edit", "resource": "repo/.git", "effect": "deny" },
+              { "action": "edit", "resource": "repo/.git/*", "effect": "deny" },
+              { "action": "edit", "resource": "repo/.git/**", "effect": "deny" },
               { "action": "edit", "resource": "repo/.github/workflows/*", "effect": "deny" },
               { "action": "edit", "resource": "repo/.github/actions/*", "effect": "deny" },
               { "action": "edit", "resource": "repo/.opencode/*", "effect": "deny" },
@@ -290,19 +316,20 @@ jobs:
 
           # Run from the parent of repo/ so repository OpenCode config,
           # plugins, skills, and agent definitions are never loaded. No
-          # GitHub/OIDC credentials are present in the agent environment.
+          # GitHub/OIDC credentials or GitHub Actions output paths are exposed.
           cd "$GITHUB_WORKSPACE"
           env -u GH_TOKEN -u GITHUB_TOKEN \
             -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
+            -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY \
             XDG_CONFIG_HOME="$config_root" \
             XDG_DATA_HOME="$RUNNER_TEMP/opencode-data" \
             XDG_CACHE_HOME="$RUNNER_TEMP/opencode-cache" \
             opencode run --standalone --archived --auto \
               --agent build \
               --model opencode/deepseek-v4.1-flash-free \
-              < /tmp/opencode-prompt.txt > /tmp/opencode-response.txt
-          if [ ! -s /tmp/opencode-response.txt ]; then
-            echo "OpenCode returned an empty response." > /tmp/opencode-response.txt
+              < /tmp/opencode-prompt.txt > "$RUNNER_TEMP/opencode-response.txt"
+          if [ ! -s "$RUNNER_TEMP/opencode-response.txt" ]; then
+            echo "OpenCode returned an empty response." > "$RUNNER_TEMP/opencode-response.txt"
           fi
 
       - name: Stage and validate agent changes
@@ -311,57 +338,149 @@ jobs:
         shell: bash
         env:
           READ_ONLY: ${{ steps.preflight.outputs.read_only }}
-          START_HEAD: ${{ steps.branch.outputs.start_head }}
+          START_HEAD: ${{ steps.resolve.outputs.start_head }}
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/repo"
+          # Discard any agent changes to Git metadata by restoring the trusted
+          # pre-agent metadata archive before running any Git command.
+          rm -rf .git
+          tar -C . -xf "$RUNNER_TEMP/trusted-git.tar"
+          chmod -R u+w .git
           git add -A
           has_changes=false
           if [ "$READ_ONLY" = "true" ]; then
             if ! git diff --cached --quiet; then
-              printf '\n\nUnexpected edits from a read-only request were discarded.' >> /tmp/opencode-response.txt
+              printf '\n\nUnexpected edits from a read-only request were discarded.' >> "$RUNNER_TEMP/opencode-response.txt"
             fi
             git reset --hard "$START_HEAD"
             git clean -fdx
           elif git diff --cached --quiet; then
-            printf '\n\nNo file changes were made.' >> /tmp/opencode-response.txt
+            printf '\n\nNo file changes were made.' >> "$RUNNER_TEMP/opencode-response.txt"
           else
-            git diff --cached --name-only -z > /tmp/opencode-changed-files
+            git diff --cached --name-only -z > "$RUNNER_TEMP/changed-files"
             if python3 - <<'PY'
+          import os
+          import subprocess
           import sys
-          from pathlib import Path
+          from pathlib import Path, PurePosixPath
 
-          raw = Path("/tmp/opencode-changed-files").read_bytes()
+          temp = Path(os.environ["RUNNER_TEMP"])
+          raw = (temp / "changed-files").read_bytes()
           paths = [p.decode("utf-8", "surrogateescape") for p in raw.split(b"\0") if p]
 
           def protected(path):
               return (
-                  path.startswith(".github/workflows/")
+                  path == ".git"
+                  or path.startswith(".git/")
+                  or path.startswith(".github/workflows/")
                   or path.startswith(".github/actions/")
                   or path.startswith(".opencode/")
                   or path in {"opencode.json", "opencode.jsonc"}
               )
 
-          blocked = [path for path in paths if protected(path)]
+          def unsafe(path):
+              if not path or path.startswith("/") or "\x00" in path:
+                  return True
+              return any(part in ("", ".", "..") for part in PurePosixPath(path).parts)
+
+          blocked = []
+          for path in paths:
+              if unsafe(path):
+                  blocked.append(f"{path} (unsafe path)")
+              elif protected(path):
+                  blocked.append(f"{path} (protected CI/OpenCode configuration)")
+
+          staged = subprocess.run(
+              ["git", "ls-files", "--stage", "-z"],
+              check=True,
+              capture_output=True,
+          ).stdout
+          modes = {}
+          for record in staged.split(b"\0"):
+              if not record:
+                  continue
+              meta, _, name = record.partition(b"\t")
+              modes[name] = meta.split(b" ", 1)[0].decode("ascii")
+          for path in paths:
+              if modes.get(path.encode("utf-8", "surrogateescape")) in {"120000", "160000"}:
+                  blocked.append(f"{path} (symlink or submodule change)")
+
           if blocked:
-              Path("/tmp/opencode-protected.txt").write_text("\n".join(blocked))
+              (temp / "blocked-paths.txt").write_text("\n".join(blocked))
               sys.exit(1)
           PY
             then
               has_changes=true
+              git diff --cached --binary --full-index > "$RUNNER_TEMP/opencode-patch.diff"
             else
               {
-                printf '\n\nOpenCode attempted to modify protected CI/OpenCode configuration; all changes were discarded:\n'
-                sed 's/^/- `/' /tmp/opencode-protected.txt | sed 's/$/`/'
-              } >> /tmp/opencode-response.txt
+                printf '\n\nOpenCode attempted to modify protected or unsafe paths; all changes were discarded:\n'
+                sed 's/^/- `/' "$RUNNER_TEMP/blocked-paths.txt" | sed 's/$/`/'
+              } >> "$RUNNER_TEMP/opencode-response.txt"
               git reset --hard "$START_HEAD"
               git clean -fdx
             fi
           fi
+          if [ "$has_changes" != "true" ]; then
+            : > "$RUNNER_TEMP/opencode-patch.diff"
+          fi
           echo "has_changes=${has_changes}" >> "$GITHUB_OUTPUT"
 
-      - name: Get OpenCode GitHub App token after agent exit
+      - name: Prepare agent result artifact
         if: steps.resolve.outputs.target_ok == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/opencode-output"
+          rm -rf "$out"
+          mkdir -p "$out"
+          cp "$RUNNER_TEMP/opencode-response.txt" "$out/response.md"
+          cp "$RUNNER_TEMP/opencode-patch.diff" "$out/patch.diff"
+
+      - name: Upload agent result
+        if: steps.resolve.outputs.target_ok == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: opencode-output-${{ github.run_id }}-${{ github.run_attempt }}
+          path: opencode-output
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Mark agent result ready
+        id: finalize
+        if: steps.resolve.outputs.target_ok == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: agent
+    if: needs.agent.result == 'success' && needs.agent.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      # Only this job receives OIDC. It never runs the agent or repository
+      # code; it applies a validated patch in a fresh checkout.
+      id-token: write
+      contents: read
+    steps:
+      - name: Download agent result
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: opencode-output-${{ github.run_id }}-${{ github.run_attempt }}
+          path: opencode-output
+
+      - name: Checkout trusted commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.agent.outputs.start_head }}
+          path: repo
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Get OpenCode GitHub App token after agent exit
         id: app-token
         shell: bash
         run: |
@@ -369,6 +488,10 @@ jobs:
           oidc_token=$(curl -fsS \
             -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
             "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=opencode-github-action" | jq -r '.value')
+          if [ -z "${oidc_token}" ] || [ "${oidc_token}" = "null" ]; then
+            echo "::error::Failed to obtain OIDC token for the OpenCode GitHub App token exchange"
+            exit 1
+          fi
           token=$(curl -fsS -X POST "https://api.opencode.ai/exchange_github_app_token" \
             -H "Authorization: Bearer ${oidc_token}" | jq -r '.token')
           if [ -z "${token}" ] || [ "${token}" = "null" ]; then
@@ -379,84 +502,206 @@ jobs:
           echo "token=${token}" >> "$GITHUB_OUTPUT"
 
       - name: Publish changes and response
-        if: steps.resolve.outputs.target_ok == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           EVENT_NAME: ${{ github.event_name }}
-          IS_PR: ${{ steps.preflight.outputs.is_pr }}
-          READ_ONLY: ${{ steps.preflight.outputs.read_only }}
-          NUMBER: ${{ steps.preflight.outputs.number }}
-          COMMENT_ID: ${{ steps.preflight.outputs.comment_id }}
-          BASE_BRANCH: ${{ steps.resolve.outputs.base_branch }}
-          HEAD_BRANCH: ${{ steps.resolve.outputs.head_branch }}
-          BRANCH: ${{ steps.branch.outputs.branch }}
-          HAS_CHANGES: ${{ steps.changes.outputs.has_changes }}
+          IS_PR: ${{ needs.agent.outputs.is_pr }}
+          READ_ONLY: ${{ needs.agent.outputs.read_only }}
+          NUMBER: ${{ needs.agent.outputs.number }}
+          COMMENT_ID: ${{ needs.agent.outputs.comment_id }}
+          BASE_BRANCH: ${{ needs.agent.outputs.base_branch }}
+          HEAD_BRANCH: ${{ needs.agent.outputs.head_branch }}
+          BRANCH: ${{ needs.agent.outputs.branch }}
+          HAS_CHANGES: ${{ needs.agent.outputs.has_changes }}
         run: |
           set -euo pipefail
           status=0
-          final=/tmp/opencode-final.md
-          cp /tmp/opencode-response.txt "$final"
+          final="$RUNNER_TEMP/opencode-final.md"
+          patch_file="$GITHUB_WORKSPACE/opencode-output/patch.diff"
+          if [ -f "$GITHUB_WORKSPACE/opencode-output/response.md" ]; then
+            cp "$GITHUB_WORKSPACE/opencode-output/response.md" "$final"
+          else
+            echo "OpenCode response was missing." > "$final"
+            status=1
+          fi
 
           if [ "$HAS_CHANGES" = "true" ]; then
             cd "$GITHUB_WORKSPACE/repo"
-            gh auth setup-git
-            git diff --cached --stat
-            git commit -m "chore: apply OpenCode changes for #${NUMBER}"
-            if [ "$IS_PR" = "true" ]; then
-              if git push origin "HEAD:${HEAD_BRANCH}"; then
-                printf '\n\nChanges were committed and pushed to `%s`. Tests were not run because shell access is disabled for the agent.' "$HEAD_BRANCH" >> "$final"
-              else
-                printf '\n\n**OpenCode could not push the changes to `%s`; the branch was not updated. See the workflow logs.**' "$HEAD_BRANCH" >> "$final"
-                status=1
-              fi
+            if ! gh auth setup-git; then
+              printf '\n\n**OpenCode could not configure Git authentication; no changes were pushed. See the workflow logs.**' >> "$final"
+              status=1
+            elif [ ! -s "$patch_file" ]; then
+              printf '\n\n**OpenCode produced no patch content; no changes were pushed. See the workflow logs.**' >> "$final"
+              status=1
+            elif ! git apply --check --binary "$patch_file"; then
+              printf '\n\n**OpenCode could not apply its generated patch; no changes were pushed. See the workflow logs.**' >> "$final"
+              status=1
+            elif ! git apply --binary --index "$patch_file"; then
+              printf '\n\n**OpenCode could not stage its generated patch; no changes were pushed. See the workflow logs.**' >> "$final"
+              status=1
+            elif ! git diff --cached --name-only -z > "$RUNNER_TEMP/publish-changed-files"; then
+              printf '\n\n**OpenCode could not inspect the generated changes; no changes were pushed. See the workflow logs.**' >> "$final"
+              status=1
             else
-              if git push -u origin "$BRANCH"; then
-                python3 - <<'PY'
+              validation_ok=false
+              if python3 - <<'PY'
           import os
-          from pathlib import Path
+          import subprocess
+          from pathlib import Path, PurePosixPath
 
-          response = Path("/tmp/opencode-response.txt").read_text(errors="replace")
-          note = "\n\nTests were not run because shell access is disabled for the agent."
-          close = f"\n\nCloses #{os.environ['NUMBER']}\n"
-          room = 55000 - len(note) - len(close)
-          if len(response) > room:
-              response = response[:room] + "\n\n... [response truncated]"
-          Path("/tmp/opencode-pr-body.md").write_text(response + note + close)
+          temp = Path(os.environ["RUNNER_TEMP"])
+          raw = (temp / "publish-changed-files").read_bytes()
+          paths = [p.decode("utf-8", "surrogateescape") for p in raw.split(b"\0") if p]
+          if not paths:
+              raise SystemExit(1)
+
+          def protected(path):
+              return (
+                  path == ".git"
+                  or path.startswith(".git/")
+                  or path.startswith(".github/workflows/")
+                  or path.startswith(".github/actions/")
+                  or path.startswith(".opencode/")
+                  or path in {"opencode.json", "opencode.jsonc"}
+              )
+
+          def unsafe(path):
+              if not path or path.startswith("/") or "\x00" in path:
+                  return True
+              return any(part in ("", ".", "..") for part in PurePosixPath(path).parts)
+
+          if any(unsafe(path) or protected(path) for path in paths):
+              raise SystemExit(1)
+
+          staged = subprocess.run(
+              ["git", "ls-files", "--stage", "-z"],
+              check=True,
+              capture_output=True,
+          ).stdout
+          modes = {}
+          for record in staged.split(b"\0"):
+              if not record:
+                  continue
+              meta, _, name = record.partition(b"\t")
+              modes[name] = meta.split(b" ", 1)[0].decode("ascii")
+          if any(
+              modes.get(path.encode("utf-8", "surrogateescape")) in {"120000", "160000"}
+              for path in paths
+          ):
+              raise SystemExit(1)
           PY
-                if pr_url=$(gh pr create --base "$BASE_BRANCH" --head "$BRANCH" \
-                  --title "OpenCode: issue #${NUMBER}" --body-file /tmp/opencode-pr-body.md); then
-                  printf '\n\nCreated PR: %s' "$pr_url" >> "$final"
+              then
+                validation_ok=true
+              fi
+              if [ "$validation_ok" != "true" ]; then
+                printf '\n\n**OpenCode produced protected or unsafe changes; nothing was pushed. See the workflow logs.**' >> "$final"
+                status=1
+              elif git diff --cached --quiet; then
+                printf '\n\n**OpenCode generated no staged changes; no changes were pushed. See the workflow logs.**' >> "$final"
+                status=1
+              elif ! git config user.name "github-actions[bot]" || ! git config user.email "41898282+github-actions[bot]@users.noreply.github.com"; then
+                printf '\n\n**OpenCode could not configure the commit identity; no changes were pushed. See the workflow logs.**' >> "$final"
+                status=1
+              elif ! git diff --cached --stat || ! git commit -m "chore: apply OpenCode changes for #${NUMBER}"; then
+                printf '\n\n**OpenCode could not commit the changes; nothing was pushed. See the workflow logs.**' >> "$final"
+                status=1
+              elif [ "$IS_PR" = "true" ]; then
+                if git push origin "HEAD:refs/heads/${HEAD_BRANCH}"; then
+                  printf '\n\nChanges were committed and pushed to `%s`. Tests were not run because shell access is disabled for the agent.' "$HEAD_BRANCH" >> "$final"
                 else
-                  printf '\n\n**OpenCode pushed `%s` but could not create the pull request. See the workflow logs.**' "$BRANCH" >> "$final"
+                  printf '\n\n**OpenCode could not push the changes to `%s`; the branch was not updated. See the workflow logs.**' "$HEAD_BRANCH" >> "$final"
                   status=1
                 fi
               else
-                printf '\n\n**OpenCode could not push branch `%s`; no pull request was created. See the workflow logs.**' "$BRANCH" >> "$final"
-                status=1
+                if git push origin "HEAD:refs/heads/${BRANCH}"; then
+                  RESPONSE_FILE="$GITHUB_WORKSPACE/opencode-output/response.md" python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          def u16len(value):
+              return len(value.encode("utf-16-le")) // 2
+
+          def clip_u16(value, limit):
+              if limit <= 0:
+                  return ""
+              if u16len(value) <= limit:
+                  return value
+              suffix = "\n\n... [response truncated]"
+              room = max(0, limit - u16len(suffix))
+              lo, hi = 0, len(value)
+              while lo < hi:
+                  mid = (lo + hi + 1) // 2
+                  if u16len(value[:mid]) <= room:
+                      lo = mid
+                  else:
+                      hi = mid - 1
+              return value[:lo] + suffix
+
+          response = Path(os.environ["RESPONSE_FILE"]).read_text(errors="replace")
+          note = "\n\nTests were not run because shell access is disabled for the agent."
+          close = f"\n\nCloses #{os.environ['NUMBER']}\n"
+          room = 60000 - u16len(note) - u16len(close)
+          body = clip_u16(response, room) + note + close
+          Path("/tmp/opencode-pr-body.md").write_text(body)
+          PY
+                  if pr_url=$(gh pr create --base "$BASE_BRANCH" --head "$BRANCH" \
+                    --title "OpenCode: issue #${NUMBER}" --body-file /tmp/opencode-pr-body.md); then
+                    printf '\n\nCreated PR: %s' "$pr_url" >> "$final"
+                  else
+                    printf '\n\n**OpenCode pushed `%s` but could not create the pull request. See the workflow logs.**' "$BRANCH" >> "$final"
+                    status=1
+                  fi
+                else
+                  printf '\n\n**OpenCode could not push branch `%s`; no pull request was created. See the workflow logs.**' "$BRANCH" >> "$final"
+                  status=1
+                fi
               fi
             fi
           fi
 
-          python3 - <<'PY'
+          FINAL_FILE="$final" python3 - <<'PY'
           import json
           import os
           from pathlib import Path
 
-          response = Path("/tmp/opencode-final.md").read_text(errors="replace")
+          def u16len(value):
+              return len(value.encode("utf-16-le")) // 2
+
+          def clip_u16(value, limit):
+              if limit <= 0:
+                  return ""
+              if u16len(value) <= limit:
+                  return value
+              suffix = "\n\n... [response truncated]"
+              room = max(0, limit - u16len(suffix))
+              lo, hi = 0, len(value)
+              while lo < hi:
+                  mid = (lo + hi + 1) // 2
+                  if u16len(value[:mid]) <= room:
+                      lo = mid
+                  else:
+                      hi = mid - 1
+              return value[:lo] + suffix
+
+          response = Path(os.environ["FINAL_FILE"]).read_text(errors="replace")
           footer = f"\n\n[github run](https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']})"
-          room = 60000 - len(footer)
-          if len(response) > room:
-              response = response[:room] + "\n\n... [response truncated]"
-          Path("/tmp/opencode-comment-payload.json").write_text(json.dumps({"body": response + footer}))
+          body = clip_u16(response, 60000 - u16len(footer)) + footer
+          Path("/tmp/opencode-comment-payload.json").write_text(json.dumps({"body": body}))
           PY
 
           if [ "$EVENT_NAME" = "pull_request_review_comment" ]; then
-            gh api -X POST "repos/${GITHUB_REPOSITORY}/pulls/${NUMBER}/comments/${COMMENT_ID}/replies" \
-              --input /tmp/opencode-comment-payload.json > /dev/null
+            if ! gh api -X POST "repos/${GITHUB_REPOSITORY}/pulls/${NUMBER}/comments/${COMMENT_ID}/replies" \
+              --input /tmp/opencode-comment-payload.json > /dev/null; then
+              echo "::error::Failed to post the OpenCode inline reply."
+              status=1
+            fi
           else
-            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${NUMBER}/comments" \
-              --input /tmp/opencode-comment-payload.json > /dev/null
+            if ! gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${NUMBER}/comments" \
+              --input /tmp/opencode-comment-payload.json > /dev/null; then
+              echo "::error::Failed to post the OpenCode comment."
+              status=1
+            fi
           fi
           exit "$status"
 

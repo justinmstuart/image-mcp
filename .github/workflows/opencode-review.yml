@@ -135,6 +135,7 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           env -u GH_TOKEN -u GITHUB_TOKEN \
             -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
+            -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY \
             XDG_CONFIG_HOME="$config_root" \
             XDG_DATA_HOME="$RUNNER_TEMP/opencode-data" \
             XDG_CACHE_HOME="$RUNNER_TEMP/opencode-cache" \
@@ -160,20 +161,41 @@ jobs:
           import os
           from pathlib import Path
 
+          def u16len(value):
+              return len(value.encode("utf-16-le")) // 2
+
+          def clip_u16(value, limit):
+              if limit <= 0:
+                  return ""
+              if u16len(value) <= limit:
+                  return value
+              suffix = "\n\n... [review truncated]"
+              room = max(0, limit - u16len(suffix))
+              lo, hi = 0, len(value)
+              while lo < hi:
+                  mid = (lo + hi + 1) // 2
+                  if u16len(value[:mid]) <= room:
+                      lo = mid
+                  else:
+                      hi = mid - 1
+              return value[:lo] + suffix
+
           review = Path("/tmp/opencode-review.md").read_text(errors="replace")
           marker = "<!-- opencode-review -->"
           header = f"## OpenCode Review\n\n{marker}\n\nReviewed commit `{os.environ['HEAD_SHA']}`.\n\n"
           footer = f"\n\n[github run](https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']})"
-          room = 60000 - len(header) - len(footer)
-          if len(review) > room:
-              review = review[:room] + "\n\n... [review truncated]"
-          Path("/tmp/opencode-comment-payload.json").write_text(json.dumps({"body": header + review + footer}))
+          room = 60000 - u16len(header) - u16len(footer)
+          body = header + clip_u16(review, room) + footer
+          Path("/tmp/opencode-comment-payload.json").write_text(json.dumps({"body": body}))
           PY
 
           # Keep one sticky review per PR instead of adding a comment per push.
-          comment_id=$(gh api --paginate --slurp \
+          # Match only comments authored by this workflow's bot identity so an
+          # external commenter cannot claim the sticky comment slot.
+          comment_id=$(gh api --paginate \
             "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" \
-            --jq '[.[][] | select(.body | contains("<!-- opencode-review -->"))] | last | .id // empty')
+            --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | contains("<!-- opencode-review -->"))) | .id' \
+            | tail -n 1)
           if [ -n "$comment_id" ]; then
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" \
               --input /tmp/opencode-comment-payload.json > /dev/null
