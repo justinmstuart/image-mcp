@@ -174,7 +174,7 @@ public static class ImageSearchTools
                 }
             };
         }
-        catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
         {
             Console.Error.WriteLine($"Image search authentication failed: {ex}");
 
@@ -187,15 +187,15 @@ public static class ImageSearchTools
                 }
             };
         }
-        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.TooManyRequests)
+        catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.Forbidden)
         {
-            Console.Error.WriteLine($"Image search rate limited: {ex}");
+            Console.Error.WriteLine($"Image search rate limited or forbidden: {ex}");
 
             return new List<ImageResult>
             {
                 new()
                 {
-                    Error = "Error: Image search rate limit reached. Please try again later.",
+                    Error = "Error: Image search rate limit reached or access was forbidden. Please try again later.",
                     Urls = null
                 }
             };

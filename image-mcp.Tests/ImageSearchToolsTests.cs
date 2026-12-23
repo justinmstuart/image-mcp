@@ -258,6 +258,23 @@ public class ImageSearchToolsTests
     }
 
     [Fact]
+    public async Task SearchImages_ReturnsRateLimitError_WhenApiReturnsForbidden()
+    {
+        var handler = new FakeHttpMessageHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.Forbidden));
+        var client = new HttpClient(handler) { BaseAddress = new Uri("https://api.unsplash.com/") };
+        var options = CreateOptions();
+
+        var results = await ImageSearchTools.SearchImages(client, options, "nature");
+
+        var result = Assert.Single(results);
+        Assert.NotNull(result.Error);
+        Assert.Contains("rate limit", result.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("client ID", result.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(result.Urls);
+    }
+
+    [Fact]
     public async Task SearchImages_ReturnsErrorResult_WhenServerReturns500()
     {
         var handler = new FakeHttpMessageHandler(_ =>
