@@ -393,6 +393,37 @@ public class ImageSearchToolsTests
     }
 
     [Fact]
+    public async Task SearchImages_EnforcesOwnTimeout_WhenHttpClientHasNoTimeout()
+    {
+        var handler = new FakeHttpMessageHandler(async (_, cancellationToken) =>
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        });
+        var client = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("https://api.unsplash.com/"),
+            Timeout = Timeout.InfiniteTimeSpan,
+        };
+        var options = CreateOptions();
+
+        var list = (await ImageSearchTools.SearchImagesCore(
+                client,
+                options,
+                "nature",
+                ImageSearchTools.DefaultPerPage,
+                false,
+                TimeSpan.FromMilliseconds(50),
+                CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5))).ToList();
+
+        var result = Assert.Single(list);
+        Assert.StartsWith("Error:", result.Error);
+        Assert.Contains("timed out", result.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(result.Urls);
+    }
+
+    [Fact]
     public async Task SearchImages_ReturnsSanitizedError_WhenUnexpectedExceptionOccurs()
     {
         const string sensitiveDetail = "secret-token-/home/user/appsettings.json";

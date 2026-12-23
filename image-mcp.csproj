@@ -30,6 +30,7 @@
 
   <ItemGroup>
     <Compile Remove="image-mcp.Tests\**" />
+    <InternalsVisibleTo Include="image-mcp.Tests" />
   </ItemGroup>
 
   <ItemGroup>

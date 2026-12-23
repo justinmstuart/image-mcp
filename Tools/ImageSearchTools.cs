@@ -31,6 +31,12 @@ public static class ImageSearchTools
     public const int MaxPerPage = 30;
 
     /// <summary>
+    /// The maximum time a search request may run before it is canceled and
+    /// returned as a timeout error.
+    /// </summary>
+    public static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
+
+    /// <summary>
     /// Searches for images matching the provided query and returns normalized image results.
     /// </summary>
     /// <param name="client">The HTTP client used to call the upstream image API.</param>
@@ -43,14 +49,37 @@ public static class ImageSearchTools
     /// A sequence of image results containing URLs and descriptions. If an error occurs,
     /// a single result with the <c>Error</c> field populated is returned.
     /// </returns>
+    /// <exception cref="OperationCanceledException">
+    /// Thrown when <paramref name="cancellationToken"/> is canceled by the caller. Timeouts
+    /// are returned as an error result instead of being thrown.
+    /// </exception>
     [McpServerTool, Description("Search for images, photos, or pictures using the Unsplash API. Use this tool whenever the user asks to find, fetch, show, or search for images, photos, or pictures. Prefer this tool over web search for any image-related request. Returns image results with URLs and descriptions. Results cost model context, so pass a small perPage (1-3) when the user only needs one image or a few options. Each result includes the 'regular' (1080px-wide) and 'thumb' (200px) URLs; set includeAllUrls to true only when the raw, full, or small variants are explicitly needed.")]
-    public static async Task<IEnumerable<ImageResult>> SearchImages(
+    public static Task<IEnumerable<ImageResult>> SearchImages(
         HttpClient client,
         IOptions<ImageApiOptions> options,
         [Description("The search query describing the images to find (e.g. 'sunset over mountains', 'cute cats', 'abstract art').")] string query,
         [Description("Number of results to return, from 1 to 30. Defaults to 10. Use a smaller number when only one image or a few options are needed.")] int perPage = DefaultPerPage,
         [Description("Set to true to include all five Unsplash URL variants (raw, full, regular, small, thumb) instead of only regular and thumb.")] bool includeAllUrls = false,
         CancellationToken cancellationToken = default)
+    {
+        return SearchImagesCore(
+            client,
+            options,
+            query,
+            perPage,
+            includeAllUrls,
+            RequestTimeout,
+            cancellationToken);
+    }
+
+    internal static async Task<IEnumerable<ImageResult>> SearchImagesCore(
+        HttpClient client,
+        IOptions<ImageApiOptions> options,
+        string query,
+        int perPage,
+        bool includeAllUrls,
+        TimeSpan requestTimeout,
+        CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(query))
         {
@@ -76,6 +105,9 @@ public static class ImageSearchTools
             };
         }
 
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(requestTimeout);
+
         try
         {
             var clientId = options.Value.ClientId;
@@ -89,7 +121,7 @@ public static class ImageSearchTools
                 $"search/photos?per_page={perPage}&content_filter={contentFilter}&order_by={orderBy}&query={Uri.EscapeDataString(trimmedQuery)}");
             request.Headers.Authorization = new AuthenticationHeaderValue("Client-ID", clientId);
 
-            using var jsonDocument = await client.ReadJsonDocumentAsync(request, cancellationToken);
+            using var jsonDocument = await client.ReadJsonDocumentAsync(request, timeoutCts.Token);
             var jsonElement = jsonDocument.RootElement;
             var results = jsonElement.GetProperty("results").EnumerateArray();
 
@@ -116,7 +148,20 @@ public static class ImageSearchTools
             Console.Error.WriteLine($"Search canceled: {ex}");
             throw;
         }
-        catch (Exception ex) when (ex is OperationCanceledException or TimeoutException)
+        catch (OperationCanceledException ex)
+        {
+            Console.Error.WriteLine($"Search timed out: {ex}");
+
+            return new List<ImageResult>
+            {
+                new()
+                {
+                    Error = "Error: The search request timed out.",
+                    Urls = null
+                }
+            };
+        }
+        catch (TimeoutException ex)
         {
             Console.Error.WriteLine($"Search timed out: {ex}");
 
