@@ -292,7 +292,22 @@ jobs:
           - The only base files available under repo/ are the paths listed in availableBaseContextFiles (materialized from the diff's merge-base commit; renamed files use their base-side path). Other files, including added or omitted files, are not present; do not assume they exist.
           - You may read the available base files only to verify behavior of changed lines. Do not inspect or ask for unrelated project files.
           - Every finding must identify the changed file and changed line/hunk and explain how the diff introduces the problem.
-          - Be concise and actionable. If there are no blocking issues introduced by this diff, say "No blocking issues found."
+          - Be concise and actionable. If there are no blocking issues introduced by this diff, set "comments" to [] and "summary" to "No blocking issues found."
+          - Return ONLY a JSON object with no surrounding prose or code fences, matching this schema:
+            {{
+              "summary": "Concise Markdown overview of the review and its severity counts.",
+              "comments": [
+                {{
+                  "path": "path/relative/to/repo",
+                  "line": 123,
+                  "side": "RIGHT",
+                  "severity": "High|Medium|Low",
+                  "body": "Concise actionable Markdown finding."
+                }}
+              ]
+            }}
+          - Each comment's path and line must point to a line present in the diff. Use side "RIGHT" with the line number in the new file for added, unchanged, or context lines, or "LEFT" with the line number in the old file for removed lines.
+          - Keep summary under 8000 characters and each comment body under 4000 characters. Limit comments to the 50 most important findings.
           Shell, edits, subagents, external reads, and network tools are disabled. Do not ask questions.
           """
           Path("/tmp/opencode-review-prompt.txt").write_text(prompt)
@@ -361,13 +376,13 @@ jobs:
             opencode run --standalone --archived \
               --agent plan \
               --model opencode/deepseek-v4.1-flash-free \
-              < /tmp/opencode-review-prompt.txt > /tmp/opencode-review.md
-          if [ ! -s /tmp/opencode-review.md ]; then
+              < /tmp/opencode-review-prompt.txt > /tmp/opencode-review.json
+          if [ ! -s /tmp/opencode-review.json ]; then
             echo "::error::OpenCode returned an empty review."
             exit 1
           fi
 
-      - name: Post or update review comment
+      - name: Submit pull request review
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -383,17 +398,17 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import re
           from pathlib import Path
 
           def u16len(value):
               return len(value.encode("utf-16-le")) // 2
 
-          def clip_u16(value, limit):
+          def clip_u16(value, limit, suffix="\n\n... [review truncated]"):
               if limit <= 0:
                   return ""
               if u16len(value) <= limit:
                   return value
-              suffix = "\n\n... [review truncated]"
               room = max(0, limit - u16len(suffix))
               lo, hi = 0, len(value)
               while lo < hi:
@@ -404,28 +419,176 @@ jobs:
                       hi = mid - 1
               return value[:lo] + suffix
 
-          review = Path("/tmp/opencode-review.md").read_text(errors="replace")
+          def parse_review(raw):
+              text = raw.strip()
+              if text.startswith("```"):
+                  lines = text.splitlines()[1:]
+                  if lines and lines[-1].strip() == "```":
+                      lines = lines[:-1]
+                  text = "\n".join(lines).strip()
+              candidates = [text]
+              start = text.find("{")
+              end = text.rfind("}")
+              if start != -1 and end > start:
+                  candidates.append(text[start:end + 1])
+              for candidate in candidates:
+                  try:
+                      obj = json.loads(candidate)
+                  except (TypeError, ValueError):
+                      continue
+                  if (
+                      isinstance(obj, dict)
+                      and isinstance(obj.get("summary"), str)
+                      and isinstance(obj.get("comments", []), list)
+                  ):
+                      return obj
+              return None
+
+          def valid_diff_lines(diff):
+              valid = {}
+              old_path = None
+              new_path = None
+              old_line = 0
+              new_line = 0
+              in_hunk = False
+              for line in diff.splitlines():
+                  if line.startswith("diff --git "):
+                      old_path = None
+                      new_path = None
+                      in_hunk = False
+                      continue
+                  if not in_hunk:
+                      if line.startswith("--- "):
+                          value = line[4:].strip()
+                          old_path = None if value == "/dev/null" else (
+                              value[2:] if value.startswith("a/") else value
+                          )
+                          continue
+                      if line.startswith("+++ "):
+                          value = line[4:].strip()
+                          new_path = None if value == "/dev/null" else (
+                              value[2:] if value.startswith("b/") else value
+                          )
+                          continue
+                      match = re.match(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+                      if match:
+                          old_line = int(match.group(1))
+                          new_line = int(match.group(2))
+                          in_hunk = True
+                      continue
+                  if line.startswith("\\"):
+                      continue
+                  if line.startswith("+"):
+                      if new_path:
+                          valid.setdefault((new_path, "RIGHT"), set()).add(new_line)
+                      new_line += 1
+                  elif line.startswith("-"):
+                      if old_path:
+                          valid.setdefault((old_path, "LEFT"), set()).add(old_line)
+                      old_line += 1
+                  elif line.startswith(" "):
+                      if new_path:
+                          valid.setdefault((new_path, "RIGHT"), set()).add(new_line)
+                      if old_path:
+                          valid.setdefault((old_path, "LEFT"), set()).add(old_line)
+                      old_line += 1
+                      new_line += 1
+                  else:
+                      in_hunk = False
+              return valid
+
+          review_raw = Path("/tmp/opencode-review.json").read_text(errors="replace")
+          parsed = parse_review(review_raw)
+          if parsed is None:
+              summary = review_raw.strip() or "No summary provided."
+              raw_comments = []
+          else:
+              summary = parsed.get("summary", "").strip() or "No summary provided."
+              raw_comments = parsed.get("comments", [])
+
+          diff = Path("/tmp/opencode-pr.diff").read_text(errors="replace")
+          valid = valid_diff_lines(diff)
+          comments = []
+          unplaced = []
+          seen = set()
+          for item in raw_comments[:200]:
+              if not isinstance(item, dict):
+                  continue
+              path = item.get("path")
+              line = item.get("line")
+              side = str(item.get("side") or "RIGHT").upper()
+              body = item.get("body")
+              severity = str(item.get("severity") or "").strip()
+              if not isinstance(path, str) or not path.strip():
+                  continue
+              path = path.strip()
+              try:
+                  line = int(line)
+              except (TypeError, ValueError):
+                  continue
+              if side not in ("RIGHT", "LEFT"):
+                  side = "RIGHT"
+              if not isinstance(body, str) or not body.strip():
+                  continue
+              body = body.strip()
+              prefix = f"**{severity} –** " if severity else ""
+              comment_body = clip_u16(prefix + body, 4000)
+              if line in valid.get((path, side), set()):
+                  key = (path, line, side, comment_body)
+                  if key in seen:
+                      continue
+                  seen.add(key)
+                  comments.append({
+                      "path": path,
+                      "line": line,
+                      "side": side,
+                      "body": comment_body,
+                  })
+                  if len(comments) >= 50:
+                      break
+              else:
+                  unplaced.append(f"- `{path}:{line}` ({side}, {severity or 'Unknown'}): {body}")
+
+          if unplaced:
+              summary += "\n\n### Findings that could not be anchored to diff lines\n\n" + "\n".join(unplaced[:50])
+              summary = clip_u16(summary, 45000)
+
           marker = "<!-- opencode-review -->"
           header = f"## OpenCode Review\n\n{marker}\n\nReviewed commit `{os.environ['HEAD_SHA']}`.\n\n"
           footer = f"\n\n[github run](https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']})"
-          room = 60000 - u16len(header) - u16len(footer)
-          body = header + clip_u16(review, room) + footer
-          Path("/tmp/opencode-comment-payload.json").write_text(json.dumps({"body": body}))
+          body = header + clip_u16(summary, 55000 - u16len(header) - u16len(footer)) + footer
+
+          payload = {
+              "commit_id": os.environ["HEAD_SHA"],
+              "event": "COMMENT",
+              "body": body,
+          }
+          if comments:
+              payload["comments"] = comments
+          Path("/tmp/opencode-review-payload.json").write_text(json.dumps(payload))
+
+          fallback_body = body
+          if comments:
+              listed = "\n\n".join(
+                  f"**`{c['path']}:{c['line']}` ({c['side']})**\n\n{c['body']}"
+                  for c in comments
+              )
+              fallback_body = clip_u16(body + "\n\n### Review comments\n\n" + listed, 60000)
+          Path("/tmp/opencode-review-fallback.json").write_text(json.dumps({
+              "commit_id": os.environ["HEAD_SHA"],
+              "event": "COMMENT",
+              "body": fallback_body,
+          }))
           PY
 
-          # Keep one sticky review per PR instead of adding a comment per push.
-          # Match only comments authored by this workflow's bot identity so an
-          # external commenter cannot claim the sticky comment slot.
-          comment_id=$(gh api --paginate \
-            "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" \
-            --jq '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | contains("<!-- opencode-review -->"))) | .id' \
-            | tail -n 1)
-          if [ -n "$comment_id" ]; then
-            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" \
-              --input /tmp/opencode-comment-payload.json > /dev/null
-          else
-            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
-              --input /tmp/opencode-comment-payload.json > /dev/null
+          # Submit a formal pull request review. Inline comments are anchored to
+          # changed lines; if GitHub rejects them, fall back to a summary review.
+          if ! gh api -X POST "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews" \
+            --input /tmp/opencode-review-payload.json > /tmp/opencode-review-response.json 2> /tmp/opencode-review-error.log; then
+            echo "::warning::Could not submit inline review comments; retrying with a summary-only review."
+            cat /tmp/opencode-review-error.log
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews" \
+              --input /tmp/opencode-review-fallback.json > /tmp/opencode-review-response.json
           fi
 
       - name: Report review failure
