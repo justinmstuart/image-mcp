@@ -59,7 +59,8 @@ public static class ProgramUtils
     /// <remarks>
     /// Automatic decompression is enabled because the image API supports Brotli/gzip; a
     /// representative search response is roughly 46 KB uncompressed and 7 KB compressed,
-    /// which reduces transfer time and bandwidth on slower connections.
+    /// which reduces transfer time and bandwidth on slower connections. The timeout is
+    /// set to 15 seconds to keep requests responsive for interactive MCP tool calls.
     /// </remarks>
     public static HttpClient CreateHttpClient(ImageApiOptions options)
     {
@@ -68,7 +69,11 @@ public static class ProgramUtils
             AutomaticDecompression = DecompressionMethods.All,
         };
 
-        var client = new HttpClient(handler) { BaseAddress = new Uri(options.BaseUrl) };
+        var client = new HttpClient(handler)
+        {
+            BaseAddress = new Uri(options.BaseUrl),
+            Timeout = TimeSpan.FromSeconds(15),
+        };
         client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("image-search", "1.0"));
         return client;
     }

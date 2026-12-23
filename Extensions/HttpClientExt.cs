@@ -8,16 +8,21 @@ namespace image_mcp.Extensions;
 internal static class HttpClientExt
 {
     /// <summary>
-    /// Sends a GET request to the specified URI and parses the response as a <see cref="JsonDocument"/>.
+    /// Sends the specified request and parses the response as a <see cref="JsonDocument"/>.
     /// </summary>
     /// <param name="client">The <see cref="HttpClient"/> instance.</param>
-    /// <param name="requestUri">The request URI.</param>
+    /// <param name="request">The HTTP request to send.</param>
+    /// <param name="cancellationToken">A token to cancel the operation.</param>
     /// <returns>A <see cref="Task{JsonDocument}"/> representing the asynchronous operation.</returns>
     /// <exception cref="HttpRequestException">Thrown if the HTTP response is unsuccessful.</exception>
-    public static async Task<JsonDocument> ReadJsonDocumentAsync(this HttpClient client, string requestUri)
+    public static async Task<JsonDocument> ReadJsonDocumentAsync(
+        this HttpClient client,
+        HttpRequestMessage request,
+        CancellationToken cancellationToken = default)
     {
-        using var response = await client.GetAsync(requestUri);
+        using var response = await client.SendAsync(request, cancellationToken);
         response.EnsureSuccessStatusCode();
-        return await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync());
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        return await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
     }
 }

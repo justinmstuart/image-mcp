@@ -2,9 +2,14 @@ namespace image_mcp.Tests.Helpers;
 
 internal sealed class FakeHttpMessageHandler : HttpMessageHandler
 {
-    private readonly Func<HttpRequestMessage, HttpResponseMessage> _responseFactory;
+    private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _responseFactory;
 
     public FakeHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responseFactory)
+        : this((request, _) => Task.FromResult(responseFactory(request)))
+    {
+    }
+
+    public FakeHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responseFactory)
     {
         _responseFactory = responseFactory;
     }
@@ -13,6 +18,6 @@ internal sealed class FakeHttpMessageHandler : HttpMessageHandler
         HttpRequestMessage request,
         CancellationToken cancellationToken)
     {
-        return Task.FromResult(_responseFactory(request));
+        return _responseFactory(request, cancellationToken);
     }
 }
