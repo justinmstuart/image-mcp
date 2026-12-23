@@ -254,6 +254,7 @@ public class ImageSearchToolsTests
         Assert.Single(list);
         Assert.NotNull(list[0].Error);
         Assert.StartsWith("Error:", list[0].Error);
+        Assert.Contains("authentication", list[0].Error, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -348,7 +349,7 @@ public class ImageSearchToolsTests
     }
 
     [Fact]
-    public async Task SearchImages_ReturnsCanceledError_WhenCancellationRequested()
+    public async Task SearchImages_PropagatesCancellation_WhenCancellationRequested()
     {
         using var cts = new CancellationTokenSource();
         var handler = new FakeHttpMessageHandler((_, cancellationToken) =>
@@ -363,16 +364,8 @@ public class ImageSearchToolsTests
         var client = new HttpClient(handler) { BaseAddress = new Uri("https://api.unsplash.com/") };
         var options = CreateOptions();
 
-        var list = (await ImageSearchTools.SearchImages(
-            client,
-            options,
-            "nature",
-            cancellationToken: cts.Token)).ToList();
-
-        var result = Assert.Single(list);
-        Assert.StartsWith("Error:", result.Error);
-        Assert.Contains("canceled", result.Error, StringComparison.OrdinalIgnoreCase);
-        Assert.Null(result.Urls);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            ImageSearchTools.SearchImages(client, options, "nature", cancellationToken: cts.Token));
     }
 
     [Fact]

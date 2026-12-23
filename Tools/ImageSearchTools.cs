@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 
@@ -113,15 +114,7 @@ public static class ImageSearchTools
         catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
         {
             Console.Error.WriteLine($"Search canceled: {ex}");
-
-            return new List<ImageResult>
-            {
-                new()
-                {
-                    Error = "Error: The search request was canceled.",
-                    Urls = null
-                }
-            };
+            throw;
         }
         catch (Exception ex) when (ex is OperationCanceledException or TimeoutException)
         {
@@ -132,6 +125,45 @@ public static class ImageSearchTools
                 new()
                 {
                     Error = "Error: The search request timed out.",
+                    Urls = null
+                }
+            };
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        {
+            Console.Error.WriteLine($"Image search authentication failed: {ex}");
+
+            return new List<ImageResult>
+            {
+                new()
+                {
+                    Error = "Error: Image search authentication failed. Check the configured Unsplash client ID.",
+                    Urls = null
+                }
+            };
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.TooManyRequests)
+        {
+            Console.Error.WriteLine($"Image search rate limited: {ex}");
+
+            return new List<ImageResult>
+            {
+                new()
+                {
+                    Error = "Error: Image search rate limit reached. Please try again later.",
+                    Urls = null
+                }
+            };
+        }
+        catch (HttpRequestException ex)
+        {
+            Console.Error.WriteLine($"Error searching images: {ex}");
+
+            return new List<ImageResult>
+            {
+                new()
+                {
+                    Error = "Error: The image search request failed.",
                     Urls = null
                 }
             };
