@@ -69,9 +69,13 @@ jobs:
             "repos/${GITHUB_REPOSITORY}/compare/${BASE_SHA}...${HEAD_SHA}" > /tmp/opencode-pr.diff
           python3 - <<'PY'
           import base64
+          import concurrent.futures
+          import http.client
           import json
           import os
+          import re
           import shutil
+          import time
           import urllib.error
           import urllib.parse
           import urllib.request
@@ -86,6 +90,10 @@ jobs:
           event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
           pr = event["pull_request"]
           compare = json.loads(Path("/tmp/opencode-compare.json").read_text())
+
+          merge_base = (compare.get("merge_base_commit") or {}).get("sha")
+          if not isinstance(merge_base, str) or not re.fullmatch(r"[0-9a-f]{40}", merge_base):
+              raise SystemExit("Could not resolve merge-base commit for review context.")
 
           commits = []
           for item in (compare.get("commits") or [])[-50:]:
@@ -106,9 +114,10 @@ jobs:
                   "changes": item.get("changes"),
               })
 
-          MAX_CONTEXT_FILES = 200
+          MAX_CONTEXT_FILES = 150
           MAX_CONTEXT_FILE_BYTES = 256 * 1024
           MAX_CONTEXT_TOTAL_BYTES = 2 * 1024 * 1024
+          MAX_CONTEXT_FETCH_SECONDS = 120
           SKIP_NAMES = {
               ".env", "AGENTS.md", "CLAUDE.md", "opencode.json", "opencode.jsonc",
           }
@@ -126,32 +135,55 @@ jobs:
                   return None
               return path
 
-          def fetch_base_file(repo, path, base_sha, token):
+          def fetch_base_file(repo, path, ref, token, api_url, max_bytes):
               encoded = urllib.parse.quote(path, safe="/")
-              url = f"https://api.github.com/repos/{repo}/contents/{encoded}?ref={base_sha}"
-              request = urllib.request.Request(url, headers={
-                  "Accept": "application/vnd.github+json",
-                  "Authorization": f"Bearer {token}",
-                  "X-GitHub-Api-Version": "2022-11-28",
-                  "User-Agent": "opencode-review",
-              })
-              try:
-                  with urllib.request.urlopen(request, timeout=30) as response:
-                      payload = json.loads(response.read().decode("utf-8"))
-              except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
-                  return None
-              if payload.get("type") != "file" or payload.get("encoding") != "base64":
-                  return None
-              content = payload.get("content")
-              if not isinstance(content, str):
-                  return None
-              try:
-                  raw = base64.b64decode(content)
-              except (ValueError, TypeError):
-                  return None
-              if len(raw) > MAX_CONTEXT_FILE_BYTES:
-                  return None
-              return raw
+              url = f"{api_url}/repos/{repo}/contents/{encoded}?ref={ref}"
+              last_error = "fetch failed"
+              for attempt in range(2):
+                  request = urllib.request.Request(url, headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {token}",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "opencode-review",
+                  })
+                  try:
+                      with urllib.request.urlopen(request, timeout=10) as response:
+                          raw_body = response.read()
+                      payload = json.loads(raw_body.decode("utf-8"))
+                  except urllib.error.HTTPError as exc:
+                      if exc.code == 404:
+                          return None, "not found in base commit"
+                      last_error = f"HTTP {exc.code}"
+                      if attempt == 0 and (exc.code == 429 or 500 <= exc.code < 600):
+                          time.sleep(1)
+                          continue
+                      return None, last_error
+                  except (OSError, http.client.HTTPException, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                      last_error = type(exc).__name__
+                      if attempt == 0:
+                          time.sleep(1)
+                          continue
+                      return None, last_error
+                  if not isinstance(payload, dict):
+                      return None, "invalid response"
+                  if payload.get("type") != "file":
+                      return None, f"not a file ({payload.get('type')})"
+                  if payload.get("encoding") != "base64":
+                      return None, "unsupported encoding"
+                  size = payload.get("size")
+                  if isinstance(size, int) and size > max_bytes:
+                      return None, f"too large ({size} bytes)"
+                  content = payload.get("content")
+                  if not isinstance(content, str):
+                      return None, "missing content"
+                  try:
+                      raw = base64.b64decode(content)
+                  except (ValueError, TypeError):
+                      return None, "invalid base64"
+                  if len(raw) > max_bytes:
+                      return None, f"too large ({len(raw)} bytes)"
+                  return raw, None
+              return None, last_error
 
           # Materialize base versions of only the files touched by this diff.
           # The rest of the repository is not available to the reviewer.
@@ -161,11 +193,9 @@ jobs:
 
           token = os.environ["GH_TOKEN"]
           repo = os.environ["GITHUB_REPOSITORY"]
-          base_sha = os.environ["BASE_SHA"]
-          materialized = []
+          api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+          candidates = []
           seen = set()
-          total_bytes = 0
-
           for item in (compare.get("files") or [])[:300]:
               status = item.get("status")
               if status == "added":
@@ -177,18 +207,51 @@ jobs:
               if rel is None or str(rel) in seen:
                   continue
               seen.add(str(rel))
-              if (
-                  len(materialized) >= MAX_CONTEXT_FILES
-                  or total_bytes >= MAX_CONTEXT_TOTAL_BYTES
-              ):
+              if len(candidates) >= MAX_CONTEXT_FILES:
                   break
-              raw = fetch_base_file(repo, str(rel), base_sha, token)
-              if raw is None or total_bytes + len(raw) > MAX_CONTEXT_TOTAL_BYTES:
+              candidates.append(str(rel))
+
+          results = {}
+          deadline = time.monotonic() + MAX_CONTEXT_FETCH_SECONDS
+          with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+              futures = {
+                  pool.submit(
+                      fetch_base_file, repo, rel, merge_base, token, api_url, MAX_CONTEXT_FILE_BYTES
+                  ): rel
+                  for rel in candidates
+              }
+              try:
+                  for future in concurrent.futures.as_completed(
+                      futures, timeout=max(1, deadline - time.monotonic())
+                  ):
+                      rel = futures[future]
+                      try:
+                          results[rel] = future.result()
+                      except Exception as exc:
+                          results[rel] = (None, type(exc).__name__)
+              except concurrent.futures.TimeoutError:
+                  for future, rel in futures.items():
+                      if rel not in results:
+                          future.cancel()
+                          results[rel] = (None, "context fetch deadline exceeded")
+
+          materialized = []
+          skipped = []
+          total_bytes = 0
+          for rel in candidates:
+              raw, reason = results.get(rel, (None, "not fetched"))
+              if raw is None:
+                  skipped.append({"path": rel, "reason": reason})
+                  if reason not in ("not found in base commit",) and not reason.startswith(("too large", "not a file", "unsupported encoding")):
+                      print(f"::warning::Could not load base context for {rel}: {reason}")
                   continue
-              target = context_root.joinpath(*rel.parts)
+              if total_bytes + len(raw) > MAX_CONTEXT_TOTAL_BYTES:
+                  skipped.append({"path": rel, "reason": "total context size limit reached"})
+                  continue
+              target = context_root.joinpath(*PurePosixPath(rel).parts)
               target.parent.mkdir(parents=True, exist_ok=True)
               target.write_bytes(raw)
-              materialized.append(str(rel))
+              materialized.append(rel)
               total_bytes += len(raw)
 
           data = {
@@ -198,6 +261,7 @@ jobs:
               "author": (pr.get("user") or {}).get("login"),
               "baseRefName": (pr.get("base") or {}).get("ref"),
               "baseRefOid": os.environ["BASE_SHA"],
+              "mergeBaseOid": merge_base,
               "headRefName": (pr.get("head") or {}).get("ref"),
               "headRefOid": os.environ["HEAD_SHA"],
               "state": pr.get("state"),
@@ -205,6 +269,7 @@ jobs:
               "commits": commits,
               "files": files,
               "availableBaseContextFiles": materialized,
+              "baseContextSkipped": skipped[:100],
           }
 
           diff = Path("/tmp/opencode-pr.diff").read_text(errors="replace")
@@ -224,7 +289,8 @@ jobs:
           - Report only bugs, regressions, or security problems introduced by lines changed in this diff.
           - Do not report pre-existing issues in unchanged code, style preferences, refactors, missing features, documentation suggestions, dependency or tooling upgrades, or project-wide improvements.
           - Do not expand the task or propose follow-up work outside the changed lines.
-          - Base versions of files touched by this diff are available under repo/ (only those files, not the full repository). You may read them only to verify behavior of changed lines. Do not inspect or ask for unrelated project files.
+          - The only base files available under repo/ are the paths listed in availableBaseContextFiles (materialized from the diff's merge-base commit; renamed files use their base-side path). Other files, including added or omitted files, are not present; do not assume they exist.
+          - You may read the available base files only to verify behavior of changed lines. Do not inspect or ask for unrelated project files.
           - Every finding must identify the changed file and changed line/hunk and explain how the diff introduces the problem.
           - Be concise and actionable. If there are no blocking issues introduced by this diff, say "No blocking issues found."
           Shell, edits, subagents, external reads, and network tools are disabled. Do not ask questions.
