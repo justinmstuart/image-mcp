@@ -42,20 +42,46 @@ jobs:
               per_page: 100,
             });
 
-            // Keep the latest review state per reviewer.
-            const latestByUser = new Map();
-            for (const review of reviews) {
+            // Reviews are returned oldest first; sort defensively by submission
+            // time and id so event ordering cannot change the outcome.
+            const orderedReviews = reviews.slice().sort((a, b) => {
+              const aTime = a.submitted_at ?? '';
+              const bTime = b.submitted_at ?? '';
+              if (aTime !== bTime) return aTime < bTime ? -1 : 1;
+              return (a.id ?? 0) - (b.id ?? 0);
+            });
+
+            // COMMENTED reviews do not change a reviewer's approval state.
+            // Track the latest decisive state and, for approval, the commit it
+            // approved so stale approvals do not satisfy the gate.
+            let latestState = 'none';
+            let approvalCommit = null;
+            for (const review of orderedReviews) {
               const login = review.user?.login?.toLowerCase();
-              if (!login) continue;
-              latestByUser.set(login, review.state);
+              if (login !== reviewer) continue;
+
+              const state = review.state;
+              if (state === 'COMMENTED' || state === 'PENDING') continue;
+
+              latestState = state;
+              if (state === 'APPROVED') {
+                approvalCommit = review.commit_id ?? null;
+              } else {
+                approvalCommit = null;
+              }
             }
 
-            const latestState = latestByUser.get(reviewer);
             if (latestState === 'APPROVED') {
-              core.info(`Approved review from ${requiredReviewer} found.`);
+              if (approvalCommit && approvalCommit === pr.head?.sha) {
+                core.info(`Approved review from ${requiredReviewer} found for current head ${pr.head.sha}.`);
+                return;
+              }
+              core.setFailed(
+                `PR author is ${pr.user.login}. The APPROVED review from ${requiredReviewer} was for commit ${approvalCommit ?? 'unknown'}, but the PR head is ${pr.head?.sha ?? 'unknown'}. A new APPROVED review is required for the current head commit.`
+              );
               return;
             }
 
             core.setFailed(
-              `PR author is ${pr.user.login}. An APPROVED review from ${requiredReviewer} is required before merge (latest state: ${latestState ?? 'none'}).`
+              `PR author is ${pr.user.login}. An APPROVED review from ${requiredReviewer} is required before merge (latest state: ${latestState}).`
             );
