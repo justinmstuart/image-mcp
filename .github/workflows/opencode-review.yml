@@ -9,8 +9,8 @@ on:
 
 permissions:
   contents: read
-  issues: write
-  pull-requests: read
+  issues: read
+  pull-requests: write
 
 concurrency:
   group: opencode-review-${{ github.event.pull_request.number }}
