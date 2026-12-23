@@ -72,8 +72,11 @@ jobs:
 
           # Do not trigger on examples in fenced/inline code, URLs, or
           # substrings such as /october. Punctuation after a command is OK.
-          sanitized = re.sub(r"```.*?```", "", body, flags=re.DOTALL)
-          sanitized = re.sub(r"`[^`\n]*`", "", sanitized)
+          code_pattern = re.compile(
+              r"```.*?(?:```|\Z)|~~~.*?(?:~~~|\Z)|`[^`\n]*`|`[^`]*(?:`|\Z)",
+              flags=re.DOTALL,
+          )
+          sanitized = code_pattern.sub("", body)
           mention = re.search(r"(?<!\S)/(?:opencode|oc)(?=$|[\s:,.;!?])", sanitized, flags=re.MULTILINE)
           bare = re.fullmatch(r"\s*/(?:opencode|oc)\s*", body) is not None
 
@@ -207,8 +210,43 @@ jobs:
               else:
                   user_prompt = "Summarize this thread. Do not modify files."
           else:
-              # Remove the command token before passing the request to the model.
-              user_prompt = re.sub(r"(?<!\S)/(?:opencode|oc)(?=$|[\s:,.;!?])", "", body, count=1, flags=re.MULTILINE).strip()
+              # Remove the command token outside code blocks before passing
+              # the request to the model, preserving code examples intact.
+              code_pattern = re.compile(
+                  r"```.*?(?:```|\Z)|~~~.*?(?:~~~|\Z)|`[^`\n]*`|`[^`]*(?:`|\Z)",
+                  flags=re.DOTALL,
+              )
+              parts = []
+              last = 0
+              removed = False
+              for match in code_pattern.finditer(body):
+                  if match.start() > last:
+                      segment = body[last:match.start()]
+                      if not removed:
+                          segment, count = re.subn(
+                              r"(?<!\S)/(?:opencode|oc)(?=$|[\s:,.;!?])",
+                              "",
+                              segment,
+                              count=1,
+                              flags=re.MULTILINE,
+                          )
+                          removed = count > 0
+                      parts.append(segment)
+                  parts.append(match.group(0))
+                  last = match.end()
+              if last < len(body):
+                  segment = body[last:]
+                  if not removed:
+                      segment, count = re.subn(
+                          r"(?<!\S)/(?:opencode|oc)(?=$|[\s:,.;!?])",
+                          "",
+                          segment,
+                          count=1,
+                          flags=re.MULTILINE,
+                      )
+                      removed = count > 0
+                  parts.append(segment)
+              user_prompt = "".join(parts).strip()
               if not user_prompt:
                   user_prompt = "Summarize this thread. Do not modify files."
               if location:
@@ -246,6 +284,50 @@ jobs:
           path: repo
           fetch-depth: 1
           persist-credentials: false
+
+      - name: Reject symlinks in workspace
+        if: steps.resolve.outputs.target_ok == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          links=$(find "$GITHUB_WORKSPACE" -type l -print)
+          if [ -n "$links" ]; then
+            echo "::error::Refusing to run OpenCode because the checkout contains symlinks:"
+            printf '%s\n' "$links"
+            exit 1
+          fi
+
+      - name: Hide repository instruction files
+        if: steps.resolve.outputs.target_ok == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import shutil
+          from pathlib import Path
+
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          backup = Path(os.environ["RUNNER_TEMP"]) / "opencode-instructions"
+          backup.mkdir(parents=True, exist_ok=True)
+          manifest = []
+          for path in sorted((workspace / "repo").rglob("*")):
+              if (
+                  not path.is_symlink()
+                  and path.is_file()
+                  and path.name in {"AGENTS.md", "CLAUDE.md"}
+              ):
+                  rel = path.relative_to(workspace).as_posix()
+                  destination = backup / rel
+                  destination.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(path, destination)
+                  manifest.append(rel)
+          (backup / "manifest.txt").write_text("\n".join(manifest))
+          for rel in manifest:
+              (workspace / rel).unlink()
+          if manifest:
+              print(f"Hidden repository instruction files: {len(manifest)}")
+          PY
 
       - name: Back up trusted Git metadata
         if: steps.resolve.outputs.target_ok == 'true'
@@ -285,7 +367,7 @@ jobs:
         run: |
           set -euo pipefail
           config_root="$RUNNER_TEMP/opencode-config"
-          mkdir -p "$config_root/opencode"
+          mkdir -p "$config_root/opencode" "$RUNNER_TEMP/opencode-home"
           cat > "$config_root/opencode/opencode.json" <<'JSON'
           {
             "$schema": "https://opencode.ai/config.json",
@@ -293,23 +375,42 @@ jobs:
               { "action": "*", "resource": "*", "effect": "deny" },
               { "action": "read", "resource": "*", "effect": "allow" },
               { "action": "glob", "resource": "*", "effect": "allow" },
-              { "action": "grep", "resource": "*", "effect": "allow" },
               { "action": "read", "resource": "*.env", "effect": "deny" },
-              { "action": "read", "resource": "*.env.*", "effect": "deny" }
+              { "action": "read", "resource": "*.env.*", "effect": "deny" },
+              { "action": "read", "resource": "*/.env", "effect": "deny" },
+              { "action": "read", "resource": "*/.env.*", "effect": "deny" },
+              { "action": "read", "resource": "**/.env", "effect": "deny" },
+              { "action": "read", "resource": "**/.env.*", "effect": "deny" }
             ]
           }
           JSON
           if [ "$READ_ONLY" != "true" ]; then
             jq '.permissions += [
               { "action": "edit", "resource": "*", "effect": "allow" },
+              { "action": "edit", "resource": ".git", "effect": "deny" },
+              { "action": "edit", "resource": ".git/*", "effect": "deny" },
+              { "action": "edit", "resource": ".git/**", "effect": "deny" },
               { "action": "edit", "resource": "repo/.git", "effect": "deny" },
               { "action": "edit", "resource": "repo/.git/*", "effect": "deny" },
               { "action": "edit", "resource": "repo/.git/**", "effect": "deny" },
+              { "action": "edit", "resource": ".github/workflows/*", "effect": "deny" },
+              { "action": "edit", "resource": ".github/actions/*", "effect": "deny" },
               { "action": "edit", "resource": "repo/.github/workflows/*", "effect": "deny" },
               { "action": "edit", "resource": "repo/.github/actions/*", "effect": "deny" },
+              { "action": "edit", "resource": ".opencode", "effect": "deny" },
+              { "action": "edit", "resource": ".opencode/*", "effect": "deny" },
+              { "action": "edit", "resource": ".opencode/**", "effect": "deny" },
+              { "action": "edit", "resource": "repo/.opencode", "effect": "deny" },
               { "action": "edit", "resource": "repo/.opencode/*", "effect": "deny" },
+              { "action": "edit", "resource": "repo/.opencode/**", "effect": "deny" },
+              { "action": "edit", "resource": "opencode.json", "effect": "deny" },
+              { "action": "edit", "resource": "opencode.jsonc", "effect": "deny" },
               { "action": "edit", "resource": "repo/opencode.json", "effect": "deny" },
-              { "action": "edit", "resource": "repo/opencode.jsonc", "effect": "deny" }
+              { "action": "edit", "resource": "repo/opencode.jsonc", "effect": "deny" },
+              { "action": "edit", "resource": "AGENTS.md", "effect": "deny" },
+              { "action": "edit", "resource": "**/AGENTS.md", "effect": "deny" },
+              { "action": "edit", "resource": "CLAUDE.md", "effect": "deny" },
+              { "action": "edit", "resource": "**/CLAUDE.md", "effect": "deny" }
             ]' "$config_root/opencode/opencode.json" > "$config_root/opencode/opencode.json.tmp"
             mv "$config_root/opencode/opencode.json.tmp" "$config_root/opencode/opencode.json"
           fi
@@ -320,7 +421,14 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           env -u GH_TOKEN -u GITHUB_TOKEN \
             -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
+            -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL \
+            -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_URL \
+            -u OPENCODE_CONFIG -u OPENCODE_CONFIG_CONTENT \
             -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY \
+            HOME="$RUNNER_TEMP/opencode-home" \
+            OPENCODE_DISABLE_PROJECT_CONFIG=1 \
+            OPENCODE_DISABLE_CLAUDE_CODE_PROMPT=1 \
+            OPENCODE_DISABLE_CLAUDE_CODE=1 \
             XDG_CONFIG_HOME="$config_root" \
             XDG_DATA_HOME="$RUNNER_TEMP/opencode-data" \
             XDG_CACHE_HOME="$RUNNER_TEMP/opencode-cache" \
@@ -332,6 +440,34 @@ jobs:
             echo "OpenCode returned an empty response." > "$RUNNER_TEMP/opencode-response.txt"
           fi
 
+      - name: Restore repository instruction files
+        if: steps.resolve.outputs.target_ok == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import shutil
+          from pathlib import Path
+
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          backup = Path(os.environ["RUNNER_TEMP"]) / "opencode-instructions"
+          manifest_file = backup / "manifest.txt"
+          if not manifest_file.is_file():
+              raise SystemExit(0)
+          for rel in manifest_file.read_text().splitlines():
+              if not rel:
+                  continue
+              source = backup / rel
+              destination = workspace / rel
+              if destination.is_symlink() or destination.is_file():
+                  destination.unlink()
+              elif destination.exists():
+                  shutil.rmtree(destination)
+              destination.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(source, destination)
+          PY
+
       - name: Stage and validate agent changes
         id: changes
         if: steps.resolve.outputs.target_ok == 'true'
@@ -341,12 +477,29 @@ jobs:
           START_HEAD: ${{ steps.resolve.outputs.start_head }}
         run: |
           set -euo pipefail
+          export HOME="$RUNNER_TEMP/stage-home"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/stage-config"
+          export GIT_CONFIG_NOSYSTEM=1
+          export GIT_CONFIG_GLOBAL=/dev/null
+          export GIT_CONFIG_SYSTEM=/dev/null
+          unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+            GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE \
+            GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS || true
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME"
           cd "$GITHUB_WORKSPACE/repo"
           # Discard any agent changes to Git metadata by restoring the trusted
           # pre-agent metadata archive before running any Git command.
           rm -rf .git
           tar -C . -xf "$RUNNER_TEMP/trusted-git.tar"
           chmod -R u+w .git
+          # The agent has no shell, but reject any symlink it somehow created
+          # before staging or running Git against the workspace.
+          links=$(find "$GITHUB_WORKSPACE" -type l -print)
+          if [ -n "$links" ]; then
+            echo "::error::Refusing to stage changes because the workspace contains symlinks:"
+            printf '%s\n' "$links"
+            exit 1
+          fi
           git add -A
           has_changes=false
           if [ "$READ_ONLY" = "true" ]; then
@@ -358,7 +511,7 @@ jobs:
           elif git diff --cached --quiet; then
             printf '\n\nNo file changes were made.' >> "$RUNNER_TEMP/opencode-response.txt"
           else
-            git diff --cached --name-only -z > "$RUNNER_TEMP/changed-files"
+            git diff --cached --no-renames --name-only -z > "$RUNNER_TEMP/changed-files"
             if python3 - <<'PY'
           import os
           import subprocess
@@ -370,6 +523,7 @@ jobs:
           paths = [p.decode("utf-8", "surrogateescape") for p in raw.split(b"\0") if p]
 
           def protected(path):
+              name = PurePosixPath(path).name
               return (
                   path == ".git"
                   or path.startswith(".git/")
@@ -377,6 +531,7 @@ jobs:
                   or path.startswith(".github/actions/")
                   or path.startswith(".opencode/")
                   or path in {"opencode.json", "opencode.jsonc"}
+                  or name in {"AGENTS.md", "CLAUDE.md"}
               )
 
           def unsafe(path):
@@ -391,19 +546,24 @@ jobs:
               elif protected(path):
                   blocked.append(f"{path} (protected CI/OpenCode configuration)")
 
-          staged = subprocess.run(
-              ["git", "ls-files", "--stage", "-z"],
-              check=True,
-              capture_output=True,
-          ).stdout
-          modes = {}
-          for record in staged.split(b"\0"):
-              if not record:
-                  continue
-              meta, _, name = record.partition(b"\t")
-              modes[name] = meta.split(b" ", 1)[0].decode("ascii")
+          def mode_map(args):
+              output = subprocess.run(args, check=True, capture_output=True).stdout
+              modes = {}
+              for record in output.split(b"\0"):
+                  if not record:
+                      continue
+                  meta, _, name = record.partition(b"\t")
+                  modes[name] = meta.split(b" ", 1)[0].decode("ascii")
+              return modes
+
+          staged_modes = mode_map(["git", "ls-files", "--stage", "-z"])
+          head_modes = mode_map(["git", "ls-tree", "-r", "-z", "HEAD"])
           for path in paths:
-              if modes.get(path.encode("utf-8", "surrogateescape")) in {"120000", "160000"}:
+              encoded = path.encode("utf-8", "surrogateescape")
+              if (
+                  staged_modes.get(encoded) in {"120000", "160000"}
+                  or head_modes.get(encoded) in {"120000", "160000"}
+              ):
                   blocked.append(f"{path} (symlink or submodule change)")
 
           if blocked:
@@ -412,7 +572,7 @@ jobs:
           PY
             then
               has_changes=true
-              git diff --cached --binary --full-index > "$RUNNER_TEMP/opencode-patch.diff"
+              git diff --cached --binary --full-index --no-renames > "$RUNNER_TEMP/opencode-patch.diff"
             else
               {
                 printf '\n\nOpenCode attempted to modify protected or unsafe paths; all changes were discarded:\n'
@@ -516,6 +676,15 @@ jobs:
           HAS_CHANGES: ${{ needs.agent.outputs.has_changes }}
         run: |
           set -euo pipefail
+          export HOME="$RUNNER_TEMP/publish-home"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/publish-config"
+          export GIT_CONFIG_NOSYSTEM=1
+          export GIT_CONFIG_GLOBAL=/dev/null
+          export GIT_CONFIG_SYSTEM=/dev/null
+          unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+            GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE \
+            GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS || true
+          mkdir -p "$HOME" "$XDG_CONFIG_HOME"
           status=0
           final="$RUNNER_TEMP/opencode-final.md"
           patch_file="$GITHUB_WORKSPACE/opencode-output/patch.diff"
@@ -528,24 +697,32 @@ jobs:
 
           if [ "$HAS_CHANGES" = "true" ]; then
             cd "$GITHUB_WORKSPACE/repo"
-            if ! gh auth setup-git; then
+            patch_index="$RUNNER_TEMP/opencode-patch-index"
+            rm -f "$patch_index"
+            if [ -n "$(find . -type l -print -quit)" ]; then
+              printf '\n\n**OpenCode refused to publish because the fresh checkout contains symlinks. See the workflow logs.**' >> "$final"
+              status=1
+            elif ! gh auth setup-git; then
               printf '\n\n**OpenCode could not configure Git authentication; no changes were pushed. See the workflow logs.**' >> "$final"
               status=1
             elif [ ! -s "$patch_file" ]; then
               printf '\n\n**OpenCode produced no patch content; no changes were pushed. See the workflow logs.**' >> "$final"
               status=1
-            elif ! git apply --check --binary "$patch_file"; then
+            elif ! GIT_INDEX_FILE="$patch_index" git read-tree HEAD; then
+              printf '\n\n**OpenCode could not prepare a temporary index for the patch; no changes were pushed. See the workflow logs.**' >> "$final"
+              status=1
+            elif ! GIT_INDEX_FILE="$patch_index" git apply --check --cached --binary "$patch_file"; then
               printf '\n\n**OpenCode could not apply its generated patch; no changes were pushed. See the workflow logs.**' >> "$final"
               status=1
-            elif ! git apply --binary --index "$patch_file"; then
+            elif ! GIT_INDEX_FILE="$patch_index" git apply --cached --binary "$patch_file"; then
               printf '\n\n**OpenCode could not stage its generated patch; no changes were pushed. See the workflow logs.**' >> "$final"
               status=1
-            elif ! git diff --cached --name-only -z > "$RUNNER_TEMP/publish-changed-files"; then
+            elif ! GIT_INDEX_FILE="$patch_index" git diff --cached --no-renames --name-only -z > "$RUNNER_TEMP/publish-changed-files"; then
               printf '\n\n**OpenCode could not inspect the generated changes; no changes were pushed. See the workflow logs.**' >> "$final"
               status=1
             else
               validation_ok=false
-              if python3 - <<'PY'
+              if GIT_INDEX_FILE="$patch_index" python3 - <<'PY'
           import os
           import subprocess
           from pathlib import Path, PurePosixPath
@@ -557,6 +734,7 @@ jobs:
               raise SystemExit(1)
 
           def protected(path):
+              name = PurePosixPath(path).name
               return (
                   path == ".git"
                   or path.startswith(".git/")
@@ -564,6 +742,7 @@ jobs:
                   or path.startswith(".github/actions/")
                   or path.startswith(".opencode/")
                   or path in {"opencode.json", "opencode.jsonc"}
+                  or name in {"AGENTS.md", "CLAUDE.md"}
               )
 
           def unsafe(path):
@@ -574,19 +753,21 @@ jobs:
           if any(unsafe(path) or protected(path) for path in paths):
               raise SystemExit(1)
 
-          staged = subprocess.run(
-              ["git", "ls-files", "--stage", "-z"],
-              check=True,
-              capture_output=True,
-          ).stdout
-          modes = {}
-          for record in staged.split(b"\0"):
-              if not record:
-                  continue
-              meta, _, name = record.partition(b"\t")
-              modes[name] = meta.split(b" ", 1)[0].decode("ascii")
+          def mode_map(args):
+              output = subprocess.run(args, check=True, capture_output=True).stdout
+              modes = {}
+              for record in output.split(b"\0"):
+                  if not record:
+                      continue
+                  meta, _, name = record.partition(b"\t")
+                  modes[name] = meta.split(b" ", 1)[0].decode("ascii")
+              return modes
+
+          staged_modes = mode_map(["git", "ls-files", "--stage", "-z"])
+          head_modes = mode_map(["git", "ls-tree", "-r", "-z", "HEAD"])
           if any(
-              modes.get(path.encode("utf-8", "surrogateescape")) in {"120000", "160000"}
+              staged_modes.get(path.encode("utf-8", "surrogateescape")) in {"120000", "160000"}
+              or head_modes.get(path.encode("utf-8", "surrogateescape")) in {"120000", "160000"}
               for path in paths
           ):
               raise SystemExit(1)
@@ -597,13 +778,13 @@ jobs:
               if [ "$validation_ok" != "true" ]; then
                 printf '\n\n**OpenCode produced protected or unsafe changes; nothing was pushed. See the workflow logs.**' >> "$final"
                 status=1
-              elif git diff --cached --quiet; then
+              elif GIT_INDEX_FILE="$patch_index" git diff --cached --quiet; then
                 printf '\n\n**OpenCode generated no staged changes; no changes were pushed. See the workflow logs.**' >> "$final"
                 status=1
               elif ! git config user.name "github-actions[bot]" || ! git config user.email "41898282+github-actions[bot]@users.noreply.github.com"; then
                 printf '\n\n**OpenCode could not configure the commit identity; no changes were pushed. See the workflow logs.**' >> "$final"
                 status=1
-              elif ! git diff --cached --stat || ! git commit -m "chore: apply OpenCode changes for #${NUMBER}"; then
+              elif ! GIT_INDEX_FILE="$patch_index" git diff --cached --stat || ! GIT_INDEX_FILE="$patch_index" git commit -m "chore: apply OpenCode changes for #${NUMBER}"; then
                 printf '\n\n**OpenCode could not commit the changes; nothing was pushed. See the workflow logs.**' >> "$final"
                 status=1
               elif [ "$IS_PR" = "true" ]; then
@@ -716,4 +897,64 @@ jobs:
               -H "Authorization: Bearer ${APP_TOKEN}" \
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" > /dev/null || true
+          fi
+
+  notify-failure:
+    needs: [agent, publish]
+    if: |
+      always() &&
+      (needs.agent.result == 'failure' || needs.publish.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Report failure
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          payload="/tmp/opencode-failure-payload.json"
+          meta=$(python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          if os.environ["EVENT_NAME"] == "pull_request_review_comment":
+              number = event["pull_request"]["number"]
+              comment_id = event["comment"]["id"]
+          else:
+              number = event["issue"]["number"]
+              comment_id = event["comment"]["id"]
+          body = (
+              "**OpenCode run failed before it could complete.** "
+              f"See the [workflow run](https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']})."
+          )
+          Path("/tmp/opencode-failure-payload.json").write_text(json.dumps({"body": body}))
+          print(number, comment_id)
+          PY
+          )
+          read -r number comment_id <<< "$meta"
+          if [ "$EVENT_NAME" = "pull_request_review_comment" ]; then
+            comments_endpoint="repos/${GITHUB_REPOSITORY}/pulls/${number}/comments?per_page=100"
+          else
+            comments_endpoint="repos/${GITHUB_REPOSITORY}/issues/${number}/comments?per_page=100"
+          fi
+          existing_comment=$(gh api --paginate "$comments_endpoint" \
+            --jq ".[] | select((.body // \"\") | contains(\"/actions/runs/${GITHUB_RUN_ID}\")) | .id" \
+            2>/dev/null | tail -n 1 || true)
+          if [ -n "$existing_comment" ]; then
+            echo "A result comment for this run already exists; skipping fallback failure comment."
+            exit 0
+          fi
+          if [ "$EVENT_NAME" = "pull_request_review_comment" ]; then
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/pulls/${number}/comments/${comment_id}/replies" \
+              --input "$payload" > /dev/null
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${number}/comments" \
+              --input "$payload" > /dev/null
           fi

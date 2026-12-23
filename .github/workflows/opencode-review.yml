@@ -35,9 +35,27 @@ jobs:
       - name: Checkout base repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           path: repo
           fetch-depth: 1
           persist-credentials: false
+
+      - name: Reject symlinks in workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          links=$(find "$GITHUB_WORKSPACE" -type l -print)
+          if [ -n "$links" ]; then
+            echo "::error::Refusing to run OpenCode because the checkout contains symlinks:"
+            printf '%s\n' "$links"
+            exit 1
+          fi
+
+      - name: Remove repository instruction files
+        shell: bash
+        run: |
+          set -euo pipefail
+          find "$GITHUB_WORKSPACE/repo" -type f \( -name AGENTS.md -o -name CLAUDE.md \) -delete
 
       - name: Install pinned OpenCode
         shell: bash
@@ -63,13 +81,20 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          gh pr view "$PR_NUMBER" --json title,body,author,baseRefName,headRefName,headRefOid,state,additions,deletions,commits,files,comments,reviews > /tmp/opencode-pr.json
-          gh pr diff "$PR_NUMBER" > /tmp/opencode-pr.diff
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve exact base/head commits for the pull request."
+            exit 1
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/compare/${BASE_SHA}...${HEAD_SHA}" > /tmp/opencode-compare.json
+          gh api -H "Accept: application/vnd.github.v3.diff" \
+            "repos/${GITHUB_REPOSITORY}/compare/${BASE_SHA}...${HEAD_SHA}" > /tmp/opencode-pr.diff
           python3 - <<'PY'
           import json
+          import os
           from pathlib import Path
 
           def clip(value, limit):
@@ -78,17 +103,41 @@ jobs:
                   return value
               return value[:limit] + f"\n... [truncated {len(value) - limit} characters]"
 
-          data = json.loads(Path("/tmp/opencode-pr.json").read_text())
-          data["commits"] = (data.get("commits") or [])[-50:]
-          data["files"] = (data.get("files") or [])[:300]
-          for key in ("comments", "reviews"):
-              items = (data.get(key) or [])[-20:]
-              data[key] = items
-              for item in items:
-                  if isinstance(item, dict) and isinstance(item.get("body"), str):
-                      item["body"] = clip(item["body"], 4000)
-          if isinstance(data.get("body"), str):
-              data["body"] = clip(data["body"], 12000)
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          pr = event["pull_request"]
+          compare = json.loads(Path("/tmp/opencode-compare.json").read_text())
+
+          commits = []
+          for item in (compare.get("commits") or [])[-50:]:
+              commit = item.get("commit") or {}
+              commits.append({
+                  "sha": item.get("sha"),
+                  "message": clip(commit.get("message"), 4000),
+                  "author": (commit.get("author") or {}).get("name"),
+              })
+          files = []
+          for item in (compare.get("files") or [])[:300]:
+              files.append({
+                  "filename": item.get("filename"),
+                  "status": item.get("status"),
+                  "additions": item.get("additions"),
+                  "deletions": item.get("deletions"),
+                  "changes": item.get("changes"),
+              })
+          data = {
+              "number": pr.get("number"),
+              "title": pr.get("title"),
+              "body": clip(pr.get("body"), 12000),
+              "author": (pr.get("user") or {}).get("login"),
+              "baseRefName": (pr.get("base") or {}).get("ref"),
+              "baseRefOid": os.environ["BASE_SHA"],
+              "headRefName": (pr.get("head") or {}).get("ref"),
+              "headRefOid": os.environ["HEAD_SHA"],
+              "state": pr.get("state"),
+              "draft": pr.get("draft"),
+              "commits": commits,
+              "files": files,
+          }
 
           diff = Path("/tmp/opencode-pr.diff").read_text(errors="replace")
           diff = clip(diff, 250000)
@@ -102,7 +151,7 @@ jobs:
           </pull_request_diff>
 
           Review this pull request. Identify bugs, regressions, security issues, and concrete improvements. Be concise and actionable. If there are no issues, say so.
-          The base branch is checked out at repo/ for read-only context; the diff above is authoritative for proposed changes. Use only the supplied context/diff and files under repo/. Shell, edits, subagents, external reads, and network tools are disabled. Do not ask questions.
+          The exact base commit is checked out at repo/ for read-only context; the diff above is authoritative for proposed changes. Use only the supplied context/diff and files under repo/. Shell, edits, subagents, external reads, and network tools are disabled. Do not ask questions.
           """
           Path("/tmp/opencode-review-prompt.txt").write_text(prompt)
           PY
@@ -114,7 +163,7 @@ jobs:
         run: |
           set -euo pipefail
           config_root="$RUNNER_TEMP/opencode-config"
-          mkdir -p "$config_root/opencode"
+          mkdir -p "$config_root/opencode" "$RUNNER_TEMP/opencode-home"
           cat > "$config_root/opencode/opencode.json" <<'JSON'
           {
             "$schema": "https://opencode.ai/config.json",
@@ -122,9 +171,12 @@ jobs:
               { "action": "*", "resource": "*", "effect": "deny" },
               { "action": "read", "resource": "*", "effect": "allow" },
               { "action": "glob", "resource": "*", "effect": "allow" },
-              { "action": "grep", "resource": "*", "effect": "allow" },
               { "action": "read", "resource": "*.env", "effect": "deny" },
-              { "action": "read", "resource": "*.env.*", "effect": "deny" }
+              { "action": "read", "resource": "*.env.*", "effect": "deny" },
+              { "action": "read", "resource": "*/.env", "effect": "deny" },
+              { "action": "read", "resource": "*/.env.*", "effect": "deny" },
+              { "action": "read", "resource": "**/.env", "effect": "deny" },
+              { "action": "read", "resource": "**/.env.*", "effect": "deny" }
             ]
           }
           JSON
@@ -135,7 +187,14 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           env -u GH_TOKEN -u GITHUB_TOKEN \
             -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
+            -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL \
+            -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_URL \
+            -u OPENCODE_CONFIG -u OPENCODE_CONFIG_CONTENT \
             -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY \
+            HOME="$RUNNER_TEMP/opencode-home" \
+            OPENCODE_DISABLE_PROJECT_CONFIG=1 \
+            OPENCODE_DISABLE_CLAUDE_CODE_PROMPT=1 \
+            OPENCODE_DISABLE_CLAUDE_CODE=1 \
             XDG_CONFIG_HOME="$config_root" \
             XDG_DATA_HOME="$RUNNER_TEMP/opencode-data" \
             XDG_CACHE_HOME="$RUNNER_TEMP/opencode-cache" \
@@ -156,6 +215,11 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
+          current_head=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.sha')
+          if [ "$current_head" != "$HEAD_SHA" ]; then
+            echo "::notice::Skipping stale review for commit ${HEAD_SHA}; PR head is now ${current_head}."
+            exit 0
+          fi
           python3 - <<'PY'
           import json
           import os
@@ -203,3 +267,14 @@ jobs:
             gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
               --input /tmp/opencode-comment-payload.json > /dev/null
           fi
+
+      - name: Report review failure
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+            -f body="**OpenCode Review failed.** See the [workflow run](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})." > /dev/null
