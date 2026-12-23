@@ -18,6 +18,8 @@ concurrency:
 
 env:
   OPENCODE_VERSION: "2.6.7"
+  OPENCODE_PRIMARY_MODEL: "opencode/deepseek-v4.1-flash-free"
+  OPENCODE_FALLBACK_MODEL: "opencode-go/deepseek-v4.1-flash-fast"
   # SHA-256 of the versioned @opencode/cli npm tarballs, pinned 2026-12-22.
   OPENCODE_CLI_LINUX_X64_SHA256: "fdde270813c51927d3b1344f91465c253b92141c476639b72048be7a4448a1ab"
   OPENCODE_CLI_LINUX_X64_BASELINE_SHA256: "c25f16a0ccd911d9f84ebb672b6dfb6504479d0458e3238c27840624c17af2a8"
@@ -360,23 +362,34 @@ jobs:
           # workspace contains only the changed files' base versions, so the
           # reviewer cannot inspect unrelated project files.
           cd "$GITHUB_WORKSPACE"
-          env -u GH_TOKEN -u GITHUB_TOKEN \
-            -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
-            -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL \
-            -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_URL \
-            -u OPENCODE_CONFIG -u OPENCODE_CONFIG_CONTENT \
-            -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY \
-            HOME="$RUNNER_TEMP/opencode-home" \
-            OPENCODE_DISABLE_PROJECT_CONFIG=1 \
-            OPENCODE_DISABLE_CLAUDE_CODE_PROMPT=1 \
-            OPENCODE_DISABLE_CLAUDE_CODE=1 \
-            XDG_CONFIG_HOME="$config_root" \
-            XDG_DATA_HOME="$RUNNER_TEMP/opencode-data" \
-            XDG_CACHE_HOME="$RUNNER_TEMP/opencode-cache" \
-            opencode run --standalone --archived \
-              --agent plan \
-              --model opencode/deepseek-v4.1-flash-free \
-              < /tmp/opencode-review-prompt.txt > /tmp/opencode-review.json
+          run_review() {
+            local model="$1"
+            env -u GH_TOKEN -u GITHUB_TOKEN \
+              -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
+              -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL \
+              -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_URL \
+              -u OPENCODE_CONFIG -u OPENCODE_CONFIG_CONTENT \
+              -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STEP_SUMMARY \
+              HOME="$RUNNER_TEMP/opencode-home" \
+              OPENCODE_DISABLE_PROJECT_CONFIG=1 \
+              OPENCODE_DISABLE_CLAUDE_CODE_PROMPT=1 \
+              OPENCODE_DISABLE_CLAUDE_CODE=1 \
+              XDG_CONFIG_HOME="$config_root" \
+              XDG_DATA_HOME="$RUNNER_TEMP/opencode-data" \
+              XDG_CACHE_HOME="$RUNNER_TEMP/opencode-cache" \
+              opencode run --standalone --archived \
+                --agent plan \
+                --model "$model" \
+                < /tmp/opencode-review-prompt.txt > /tmp/opencode-review.json
+          }
+
+          if ! run_review "${OPENCODE_PRIMARY_MODEL}"; then
+            echo "::warning::Primary review model ${OPENCODE_PRIMARY_MODEL} failed; retrying with ${OPENCODE_FALLBACK_MODEL}."
+            run_review "${OPENCODE_FALLBACK_MODEL}"
+          elif [ ! -s /tmp/opencode-review.json ]; then
+            echo "::warning::Primary review model returned an empty review; retrying with ${OPENCODE_FALLBACK_MODEL}."
+            run_review "${OPENCODE_FALLBACK_MODEL}"
+          fi
           if [ ! -s /tmp/opencode-review.json ]; then
             echo "::error::OpenCode returned an empty review."
             exit 1
