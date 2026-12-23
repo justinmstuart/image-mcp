@@ -112,7 +112,7 @@ jobs:
           base_sha=""
           head_sha=""
           if [ "$IS_PR" = "true" ]; then
-            gh pr view "$NUMBER" --json title,body,author,baseRefName,headRefName,headRefOid,state,isCrossRepository,additions,deletions,commits,files,comments,reviews > /tmp/opencode-context.json
+            gh pr view "$NUMBER" --repo "$GITHUB_REPOSITORY" --json title,body,author,baseRefName,headRefName,headRefOid,state,isCrossRepository,additions,deletions,commits,files,comments,reviews > /tmp/opencode-context.json
             if [ "$(jq -r '.state' /tmp/opencode-context.json)" != "OPEN" ]; then
               echo "::notice::Skipping OpenCode because issue/PR #${NUMBER} is not open."
               echo "target_ok=false" >> "$GITHUB_OUTPUT"
@@ -138,13 +138,13 @@ jobs:
             checkout_sha="$head_sha"
             branch="$head_branch"
           else
-            gh issue view "$NUMBER" --json title,body,author,createdAt,state,comments > /tmp/opencode-context.json
+            gh issue view "$NUMBER" --repo "$GITHUB_REPOSITORY" --json title,body,author,createdAt,state,comments > /tmp/opencode-context.json
             if [ "$(jq -r '.state' /tmp/opencode-context.json)" != "OPEN" ]; then
               echo "::notice::Skipping OpenCode because issue #${NUMBER} is not open."
               echo "target_ok=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            base_branch=$(gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')
+            base_branch=$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.default_branch')
             base_sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${base_branch}" --jq '.sha')
             if [[ ! "$base_sha" =~ ^[0-9a-f]{40}$ ]]; then
               echo "::error::Could not resolve the default branch commit for issue #${NUMBER}."
@@ -410,7 +410,13 @@ jobs:
               { "action": "edit", "resource": "AGENTS.md", "effect": "deny" },
               { "action": "edit", "resource": "**/AGENTS.md", "effect": "deny" },
               { "action": "edit", "resource": "CLAUDE.md", "effect": "deny" },
-              { "action": "edit", "resource": "**/CLAUDE.md", "effect": "deny" }
+              { "action": "edit", "resource": "**/CLAUDE.md", "effect": "deny" },
+              { "action": "edit", "resource": "*.env", "effect": "deny" },
+              { "action": "edit", "resource": "*.env.*", "effect": "deny" },
+              { "action": "edit", "resource": "*/.env", "effect": "deny" },
+              { "action": "edit", "resource": "*/.env.*", "effect": "deny" },
+              { "action": "edit", "resource": "**/.env", "effect": "deny" },
+              { "action": "edit", "resource": "**/.env.*", "effect": "deny" }
             ]' "$config_root/opencode/opencode.json" > "$config_root/opencode/opencode.json.tmp"
             mv "$config_root/opencode/opencode.json.tmp" "$config_root/opencode/opencode.json"
           fi
@@ -532,6 +538,8 @@ jobs:
                   or path.startswith(".opencode/")
                   or path in {"opencode.json", "opencode.jsonc"}
                   or name in {"AGENTS.md", "CLAUDE.md"}
+                  or name == ".env"
+                  or name.startswith(".env.")
               )
 
           def unsafe(path):
@@ -679,7 +687,7 @@ jobs:
           export HOME="$RUNNER_TEMP/publish-home"
           export XDG_CONFIG_HOME="$RUNNER_TEMP/publish-config"
           export GIT_CONFIG_NOSYSTEM=1
-          export GIT_CONFIG_GLOBAL=/dev/null
+          export GIT_CONFIG_GLOBAL="$HOME/.gitconfig"
           export GIT_CONFIG_SYSTEM=/dev/null
           unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
             GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE \
@@ -743,6 +751,8 @@ jobs:
                   or path.startswith(".opencode/")
                   or path in {"opencode.json", "opencode.jsonc"}
                   or name in {"AGENTS.md", "CLAUDE.md"}
+                  or name == ".env"
+                  or name.startswith(".env.")
               )
 
           def unsafe(path):
