@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Net.Http.Headers;
 using System.Text.Json;
 
 using image_mcp.Extensions;
@@ -36,6 +37,7 @@ public static class ImageSearchTools
     /// <param name="query">The user-provided search query.</param>
     /// <param name="perPage">The number of results to return (1-<see cref="MaxPerPage"/>).</param>
     /// <param name="includeAllUrls">When true, returns all five URL variants instead of only <c>regular</c> and <c>thumb</c>.</param>
+    /// <param name="cancellationToken">A token to cancel the search operation.</param>
     /// <returns>
     /// A sequence of image results containing URLs and descriptions. If an error occurs,
     /// a single result with the <c>Error</c> field populated is returned.
@@ -46,8 +48,21 @@ public static class ImageSearchTools
         IOptions<ImageApiOptions> options,
         [Description("The search query describing the images to find (e.g. 'sunset over mountains', 'cute cats', 'abstract art').")] string query,
         [Description("Number of results to return, from 1 to 30. Defaults to 10. Use a smaller number when only one image or a few options are needed.")] int perPage = DefaultPerPage,
-        [Description("Set to true to include all five Unsplash URL variants (raw, full, regular, small, thumb) instead of only regular and thumb.")] bool includeAllUrls = false)
+        [Description("Set to true to include all five Unsplash URL variants (raw, full, regular, small, thumb) instead of only regular and thumb.")] bool includeAllUrls = false,
+        CancellationToken cancellationToken = default)
     {
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            return new List<ImageResult>
+            {
+                new()
+                {
+                    Error = "Error: query cannot be empty.",
+                    Urls = null
+                }
+            };
+        }
+
         if (perPage < 1 || perPage > MaxPerPage)
         {
             return new List<ImageResult>
@@ -63,11 +78,17 @@ public static class ImageSearchTools
         try
         {
             var clientId = options.Value.ClientId;
+            var trimmedQuery = query.Trim();
 
             const string contentFilter = "high";
             const string orderBy = "relevant";
 
-            using var jsonDocument = await client.ReadJsonDocumentAsync($"search/photos?client_id={clientId}&per_page={perPage}&content_filter={contentFilter}&order_by={orderBy}&query={Uri.EscapeDataString(query)}");
+            using var request = new HttpRequestMessage(
+                HttpMethod.Get,
+                $"search/photos?per_page={perPage}&content_filter={contentFilter}&order_by={orderBy}&query={Uri.EscapeDataString(trimmedQuery)}");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Client-ID", clientId);
+
+            using var jsonDocument = await client.ReadJsonDocumentAsync(request, cancellationToken);
             var jsonElement = jsonDocument.RootElement;
             var results = jsonElement.GetProperty("results").EnumerateArray();
 
@@ -89,16 +110,41 @@ public static class ImageSearchTools
 
             return images;
         }
-        catch (Exception ex)
+        catch (OperationCanceledException ex) when (cancellationToken.IsCancellationRequested)
         {
-            Console.Error.WriteLine($"Error searching images: {ex.Message}");
-            Console.Error.WriteLine($"Stack trace: {ex.StackTrace}");
+            Console.Error.WriteLine($"Search canceled: {ex}");
 
             return new List<ImageResult>
             {
                 new()
                 {
-                    Error = $"Error: {ex.Message}",
+                    Error = "Error: The search request was canceled.",
+                    Urls = null
+                }
+            };
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or TimeoutException)
+        {
+            Console.Error.WriteLine($"Search timed out: {ex}");
+
+            return new List<ImageResult>
+            {
+                new()
+                {
+                    Error = "Error: The search request timed out.",
+                    Urls = null
+                }
+            };
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Error searching images: {ex}");
+
+            return new List<ImageResult>
+            {
+                new()
+                {
+                    Error = "Error: An unexpected error occurred while searching images.",
                     Urls = null
                 }
             };

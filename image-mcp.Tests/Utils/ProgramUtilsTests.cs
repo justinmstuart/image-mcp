@@ -77,6 +77,18 @@ public class ProgramUtilsTests
     }
 
     [Fact]
+    public void CreateHttpClient_SetsInteractiveTimeout()
+    {
+        using var client = ProgramUtils.CreateHttpClient(new ImageApiOptions
+        {
+            BaseUrl = "https://example.com/api/",
+            ClientId = "test_client_id",
+        });
+
+        Assert.Equal(TimeSpan.FromSeconds(15), client.Timeout);
+    }
+
+    [Fact]
     public async Task CreateHttpClient_RequestsCompression_AndDecompressesBrotliResponse()
     {
         const string json = """{"results":[]}""";

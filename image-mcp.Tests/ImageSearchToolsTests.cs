@@ -273,7 +273,7 @@ public class ImageSearchToolsTests
     }
 
     [Fact]
-    public async Task SearchImages_UsesClientIdFromOptions()
+    public async Task SearchImages_SendsClientIdInAuthorizationHeader_NotInUrl()
     {
         HttpRequestMessage? capturedRequest = null;
         var handler = new FakeHttpMessageHandler(req =>
@@ -291,7 +291,131 @@ public class ImageSearchToolsTests
         await ImageSearchTools.SearchImages(client, options, "test");
 
         Assert.NotNull(capturedRequest);
-        Assert.Contains("my_custom_client_id", capturedRequest!.RequestUri!.Query);
+        Assert.NotNull(capturedRequest!.Headers.Authorization);
+        Assert.Equal("Client-ID", capturedRequest.Headers.Authorization!.Scheme);
+        Assert.Equal("my_custom_client_id", capturedRequest.Headers.Authorization.Parameter);
+        Assert.DoesNotContain("my_custom_client_id", capturedRequest.RequestUri!.ToString());
+        Assert.DoesNotContain("client_id", capturedRequest.RequestUri.Query);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("\t\n")]
+    public async Task SearchImages_ReturnsError_WhenQueryIsEmptyOrWhitespace(string query)
+    {
+        var requestMade = false;
+        var handler = new FakeHttpMessageHandler(_ =>
+        {
+            requestMade = true;
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"results": []}""", System.Text.Encoding.UTF8, "application/json")
+            };
+        });
+        var client = new HttpClient(handler) { BaseAddress = new Uri("https://api.unsplash.com/") };
+        var options = CreateOptions();
+
+        var list = (await ImageSearchTools.SearchImages(client, options, query)).ToList();
+
+        var result = Assert.Single(list);
+        Assert.StartsWith("Error:", result.Error);
+        Assert.Contains("query", result.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(result.Urls);
+        Assert.False(requestMade);
+    }
+
+    [Fact]
+    public async Task SearchImages_TrimsQuery_BeforeSendingRequest()
+    {
+        HttpRequestMessage? capturedRequest = null;
+        var handler = new FakeHttpMessageHandler(req =>
+        {
+            capturedRequest = req;
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"results": []}""", System.Text.Encoding.UTF8, "application/json")
+            };
+        });
+        var client = new HttpClient(handler) { BaseAddress = new Uri("https://api.unsplash.com/") };
+        var options = CreateOptions();
+
+        await ImageSearchTools.SearchImages(client, options, "  nature  ");
+
+        Assert.NotNull(capturedRequest);
+        Assert.Contains("query=nature", capturedRequest!.RequestUri!.Query);
+        Assert.DoesNotContain("%20", capturedRequest.RequestUri.Query);
+    }
+
+    [Fact]
+    public async Task SearchImages_ReturnsCanceledError_WhenCancellationRequested()
+    {
+        using var cts = new CancellationTokenSource();
+        var handler = new FakeHttpMessageHandler((_, cancellationToken) =>
+        {
+            cts.Cancel();
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"results": []}""", System.Text.Encoding.UTF8, "application/json")
+            });
+        });
+        var client = new HttpClient(handler) { BaseAddress = new Uri("https://api.unsplash.com/") };
+        var options = CreateOptions();
+
+        var list = (await ImageSearchTools.SearchImages(
+            client,
+            options,
+            "nature",
+            cancellationToken: cts.Token)).ToList();
+
+        var result = Assert.Single(list);
+        Assert.StartsWith("Error:", result.Error);
+        Assert.Contains("canceled", result.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(result.Urls);
+    }
+
+    [Fact]
+    public async Task SearchImages_ReturnsTimeoutError_WhenHttpClientTimesOut()
+    {
+        var handler = new FakeHttpMessageHandler(async (_, cancellationToken) =>
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        });
+        var client = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("https://api.unsplash.com/"),
+            Timeout = TimeSpan.FromMilliseconds(100),
+        };
+        var options = CreateOptions();
+
+        var list = (await ImageSearchTools.SearchImages(client, options, "nature")
+            .WaitAsync(TimeSpan.FromSeconds(5))).ToList();
+
+        var result = Assert.Single(list);
+        Assert.StartsWith("Error:", result.Error);
+        Assert.Contains("timed out", result.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(result.Urls);
+    }
+
+    [Fact]
+    public async Task SearchImages_ReturnsSanitizedError_WhenUnexpectedExceptionOccurs()
+    {
+        const string sensitiveDetail = "secret-token-/home/user/appsettings.json";
+        var handler = new FakeHttpMessageHandler(_ => throw new InvalidOperationException(sensitiveDetail));
+        var client = new HttpClient(handler) { BaseAddress = new Uri("https://api.unsplash.com/") };
+        var options = CreateOptions("my_custom_client_id");
+
+        var list = (await ImageSearchTools.SearchImages(client, options, "nature")).ToList();
+
+        var result = Assert.Single(list);
+        Assert.StartsWith("Error:", result.Error);
+        Assert.DoesNotContain(sensitiveDetail, result.Error);
+        Assert.DoesNotContain("secret-token", result.Error);
+        Assert.DoesNotContain("appsettings", result.Error);
+        Assert.DoesNotContain("my_custom_client_id", result.Error);
+        Assert.Null(result.Urls);
     }
 
     [Fact]
